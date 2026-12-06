@@ -33,7 +33,7 @@ event('Stop', 'a'); event('SessionEnd', 'b');
 assert.match(run(['status']).stdout, /busy:\s+0/);
 
 // watcher: no shutdown without activity, shutdown after all sessions idle
-const w = spawn(process.execPath, ['night-owl.mjs', 'watch'], { env, stdio: 'ignore' });
+run(['on']);
 await sleep(4000);
 assert.ok(!log().includes('shutdown requested'), 'must not fire without seen activity');
 event('UserPromptSubmit', 'a'); event('UserPromptSubmit', 'b');
@@ -46,6 +46,22 @@ await sleep(5000);
 assert.ok(log().includes('shutdown requested'), 'should fire after grace');
 await sleep(7000);
 assert.ok(log().includes('shutting down'));
-w.kill();
+run(['off']);
+
+// UI: serves page, rejects POST without token, arms with it
+const PORT = 47470 + (process.pid % 100);
+const u = spawn(process.execPath, ['night-owl.mjs', 'ui'], { env: { ...env, NIGHT_OWL_PORT: String(PORT), NIGHT_OWL_NO_OPEN: '1' }, stdio: 'ignore' });
+await sleep(1500);
+const base = `http://127.0.0.1:${PORT}`;
+const token = (await (await fetch(base)).text()).match(/'x-night-owl': '([\w-]+)'/)[1];
+assert.equal((await (await fetch(base + '/api/status')).json()).armed, false);
+assert.equal((await fetch(base + '/api/on', { method: 'POST' })).status, 403);
+const post = async (p) => (await fetch(base + p, { method: 'POST', headers: { 'x-night-owl': token } })).json();
+const on = await post('/api/on');
+assert.equal(on.armed, true);
+assert.equal((await post('/api/off')).armed, false);
+await sleep(2500); // watcher sees disarm and exits
+assert.throws(() => process.kill(on.pid, 0), 'watcher must exit after off');
+u.kill();
 console.log('ok');
 fs.rmSync(tmp, { recursive: true, force: true });

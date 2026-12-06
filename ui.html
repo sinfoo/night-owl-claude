@@ -1,0 +1,144 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Night Owl</title>
+<link rel="icon" href="/favicon.png">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Fredoka:wght@500;600;700&family=Nunito:wght@500;700;800&display=swap" rel="stylesheet">
+<style>
+  :root {
+    --night: #12062b; --deep: #1d0c44; --card: #24105a; --line: #ffffff1f;
+    --ink: #f6efff; --soft: #c9b5f5; --dim: #9a84cf;
+    --violet: #9b5cff; --glow: #c79bff; --mint: #7dffc0; --beak: #ffa62b;
+  }
+  * { box-sizing: border-box; margin: 0; }
+  body {
+    min-height: 100vh; display: grid; place-items: center; padding: 24px;
+    font: 500 15px/1.5 Nunito, "Segoe UI", system-ui, sans-serif; color: var(--ink);
+    background:
+      radial-gradient(1px 1px at 12% 18%, #fff 50%, #0000 51%), radial-gradient(1.5px 1.5px at 82% 12%, #fffc 50%, #0000 51%),
+      radial-gradient(1px 1px at 68% 78%, #fffa 50%, #0000 51%), radial-gradient(1.5px 1.5px at 24% 84%, #fff9 50%, #0000 51%),
+      radial-gradient(1px 1px at 91% 55%, #fffb 50%, #0000 51%), radial-gradient(1px 1px at 6% 52%, #fff8 50%, #0000 51%),
+      radial-gradient(1px 1px at 44% 8%, #fff9 50%, #0000 51%), radial-gradient(1.5px 1.5px at 57% 93%, #fff7 50%, #0000 51%),
+      radial-gradient(60% 50% at 80% 0%, #5b23c966, #0000), radial-gradient(50% 45% at 0% 100%, #3d1a9a88, #0000), var(--night);
+  }
+  .card {
+    width: min(440px, 100%); border-radius: 30px; overflow: hidden; background: linear-gradient(180deg, var(--card), var(--deep));
+    border: 1px solid var(--line); box-shadow: 0 0 0 6px #9b5cff14, 0 40px 80px -20px #000c, inset 0 1px 0 #ffffff26;
+    animation: rise .6s cubic-bezier(.2, .9, .3, 1) both;
+  }
+  @keyframes rise { from { opacity: 0; transform: translateY(14px) scale(.98); } }
+  .sky { height: 150px; background: url(/banner.webp) 100% 22% / 230% auto no-repeat; -webkit-mask: linear-gradient(#000 55%, #0000); mask: linear-gradient(#000 55%, #0000); }
+  .head { display: flex; align-items: flex-end; gap: 14px; margin-top: -58px; padding: 0 26px; position: relative; }
+  .head img { width: 92px; height: 92px; filter: drop-shadow(0 10px 18px #0009); transition: transform .5s; }
+  .on .head img { animation: bob 4s ease-in-out infinite; }
+  @keyframes bob { 50% { transform: translateY(-4px) rotate(-2deg); } }
+  .name { font: 700 22px/1 Fredoka, sans-serif; letter-spacing: .01em; padding-bottom: 12px; flex: 1; white-space: nowrap; }
+  .name small { display: block; font: 700 11px/1 Nunito, sans-serif; letter-spacing: .14em; text-transform: uppercase; color: var(--dim); margin-top: 7px; }
+
+  .pill { margin-bottom: 12px; white-space: nowrap; display: inline-flex; align-items: center; gap: 8px; padding: 7px 13px 7px 11px; border-radius: 99px;
+    font: 800 12px/1 Nunito, sans-serif; letter-spacing: .1em; text-transform: uppercase; color: var(--dim); background: #ffffff0f; border: 1px solid var(--line); }
+  .pill i { width: 9px; height: 9px; border-radius: 50%; border: 2px solid currentColor; }
+  .on .pill { color: var(--mint); background: #7dffc014; border-color: #7dffc04d; }
+  .counting .pill { color: var(--beak); background: #ffa62b14; border-color: #ffa62b4d; }
+  .on .pill i { background: currentColor; border: 0; box-shadow: 0 0 0 0 currentColor; animation: ping 1.8s ease-out infinite; }
+  @keyframes ping { to { box-shadow: 0 0 0 9px #0000; } }
+
+  main { padding: 22px 26px 26px; }
+  h1 { font: 600 27px/1.15 Fredoka, sans-serif; text-wrap: balance; }
+  h1 b { font-weight: 700; color: var(--glow); font-variant-numeric: tabular-nums; }
+  .counting h1 b { color: var(--beak); }
+  p.sub { color: var(--soft); margin-top: 6px; min-height: 3em; }
+
+  .toggle { all: unset; box-sizing: border-box; width: 100%; margin-top: 16px; display: flex; align-items: center; justify-content: space-between; gap: 16px;
+    padding: 16px 18px; border-radius: 20px; cursor: pointer; background: #ffffff0d; border: 1px solid var(--line); transition: background .2s, border-color .2s, transform .1s; }
+  .toggle:hover { background: #ffffff17; } .toggle:active { transform: scale(.99); }
+  .toggle:focus-visible, .mini:focus-visible { outline: 2px solid var(--glow); outline-offset: 3px; }
+  .on .toggle { background: linear-gradient(120deg, #9b5cff40, #6a2cff26); border-color: #c79bff66; }
+  .toggle span { font-weight: 800; } .toggle span em { display: block; font-style: normal; font-weight: 500; font-size: 13px; color: var(--soft); }
+  .sw { flex: none; width: 58px; height: 32px; border-radius: 99px; background: #0b041f; border: 1px solid var(--line); position: relative; transition: background .25s; }
+  .sw::after { content: ""; position: absolute; top: 3px; left: 3px; width: 24px; height: 24px; border-radius: 50%; background: var(--dim);
+    box-shadow: inset -7px -2px 0 0 #0b041f; transition: transform .3s cubic-bezier(.3, 1.5, .5, 1), background .25s, box-shadow .25s; }
+  .on .sw { background: var(--violet); }
+  .on .sw::after { transform: translateX(26px); background: #fff; box-shadow: inset 0 0 0 0 #0000, 0 0 14px #fff9; }
+
+  .stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; margin-top: 12px; }
+  .stat { padding: 13px 14px; border-radius: 16px; background: #0b041f66; border: 1px solid #ffffff14; }
+  .stat dt { font: 800 10.5px/1 Nunito, sans-serif; letter-spacing: .12em; text-transform: uppercase; color: var(--dim); }
+  .stat dd { font: 600 20px/1.1 Fredoka, sans-serif; margin-top: 8px; font-variant-numeric: tabular-nums; }
+  .stat dd.warn { color: var(--beak); }
+  .mini { all: unset; cursor: pointer; font: 800 12px/1 Nunito, sans-serif; color: var(--night); background: var(--beak); padding: 6px 10px; border-radius: 99px; }
+  footer { margin-top: 16px; font-size: 12.5px; color: var(--dim); display: flex; gap: 8px; justify-content: space-between; }
+  footer b { color: var(--beak); }
+  @media (prefers-reduced-motion: reduce) { *, *::after { animation: none !important; transition: none !important; } }
+</style>
+</head>
+<body>
+<div class="card" id="card">
+  <div class="sky" role="presentation"></div>
+  <div class="head">
+    <img src="/logo.png" alt="Night Owl logo">
+    <div class="name">Night Owl<small>for Claude Code</small></div>
+    <div class="pill" role="status"><i></i><span id="pill">Off</span></div>
+  </div>
+  <main>
+    <h1 id="title">Owl is asleep</h1>
+    <p class="sub" id="sub">&nbsp;</p>
+    <button class="toggle" id="toggle" role="switch" aria-checked="false">
+      <span>Shut down when Claude finishes<em id="hint">Turn on before you go to bed</em></span>
+      <div class="sw"></div>
+    </button>
+    <dl class="stats">
+      <div class="stat"><dt>Working</dt><dd id="busy">0</dd></div>
+      <div class="stat"><dt>Shutdown</dt><dd id="eta">–</dd></div>
+      <div class="stat"><dt>Hooks</dt><dd id="hooks">–</dd></div>
+    </dl>
+    <footer><span>Shutdown force-closes other apps. Save your work.</span><b id="dry"></b></footer>
+  </main>
+</div>
+<script>
+const $ = (id) => document.getElementById(id);
+const mmss = (ms) => { const s = Math.max(0, Math.ceil(ms / 1000)); return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`; };
+let armed = false;
+
+function render(s) {
+  armed = s.armed;
+  const left = s.eta ? mmss(s.eta - s.now) : null;
+  $('card').className = 'card' + (s.armed ? ' on' : '') + (s.counting ? ' counting' : '');
+  $('toggle').setAttribute('aria-checked', s.armed);
+  $('pill').textContent = !s.armed ? 'Off' : s.counting ? 'Shutdown' : 'Active';
+  const plural = s.busy === 1 ? 'session' : 'sessions';
+  const [title, sub] =
+    !s.armed ? ['Owl is asleep', s.busy ? `${s.busy} Claude ${plural} working. Your PC stays on when they finish.` : 'Your PC stays on. Turn the switch on to let it shut down after Claude.']
+    : s.counting ? [`Shutting down in <b>${left}</b>`, 'All sessions finished. Turn the switch off to cancel.']
+    : s.busy ? [`Watching <b>${s.busy}</b> ${plural}`, 'Go to sleep. The PC shuts down once every session has finished.']
+    : left ? [`All quiet. Shutdown in <b>${left}</b>`, 'Every session finished. New Claude activity resets the timer.']
+    : ['Waiting for Claude', 'Nothing has run since you turned this on. It will not shut down until Claude has worked.'];
+  $('title').innerHTML = title;
+  $('sub').textContent = sub;
+  $('hint').textContent = s.armed ? 'On. Turn off to keep the PC awake' : 'Turn on before you go to bed';
+  $('busy').textContent = s.busy;
+  $('eta').textContent = left || '–';
+  $('hooks').className = s.hooks ? '' : 'warn';
+  $('hooks').innerHTML = s.hooks ? 'Ready' : '<button class="mini" id="install">Install</button>';
+  $('dry').textContent = s.dry ? 'Dry run' : '';
+  document.title = s.counting ? `${left} · Night Owl` : s.armed ? 'Active · Night Owl' : 'Night Owl';
+}
+async function api(path, method = 'GET') {
+  try {
+    const r = await fetch('/api/' + path, { method, headers: { 'x-night-owl': '__TOKEN__' } });
+    const s = await r.json();
+    if (s.error) throw new Error(s.error);
+    render(s);
+  } catch (e) { $('pill').textContent = 'Offline'; $('sub').textContent = e.message.includes('fetch') ? 'Lost the Night Owl process. Run "night-owl ui" again.' : e.message; }
+}
+$('toggle').onclick = () => api(armed ? 'off' : 'on', 'POST');
+document.addEventListener('click', (e) => { if (e.target.id === 'install') api('install', 'POST'); });
+api('status');
+setInterval(() => api('status'), 1000);
+</script>
+</body>
+</html>

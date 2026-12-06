@@ -5,12 +5,15 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import http from 'node:http';
+import { randomUUID } from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 const HOME = process.env.NIGHT_OWL_HOME || path.join(os.homedir(), '.night-owl');
 const SESS = path.join(HOME, 'sessions');
 const ARMED = path.join(HOME, 'armed.json');
+const STATE = path.join(HOME, 'state.json'); // watcher progress, read by the UI
 const LOG = path.join(HOME, 'night-owl.log');
 const SETTINGS = process.env.NIGHT_OWL_SETTINGS || path.join(os.homedir(), '.claude', 'settings.json');
 const SELF = fileURLToPath(import.meta.url);
@@ -73,11 +76,11 @@ function osAbort() {
 
 // ---- watcher (detached background process) ----
 async function watch() {
-  fs.mkdirSync(HOME, { recursive: true });
-  fs.writeFileSync(ARMED, JSON.stringify({ pid: process.pid, since: Date.now() }));
+  // arm() owns armed.json; the watcher never writes it, so a quick off cannot be undone by a late-starting watcher
   const armed = () => readArmed()?.pid === process.pid;
   let seen = false; // only shut down after we saw Claude work since arming
   let idleSince = null;
+  const put = (shutdownAt = null) => { try { fs.writeFileSync(STATE, JSON.stringify({ seen, idleSince, shutdownAt })); } catch {} };
   log(`armed pid=${process.pid}`);
   while (armed()) {
     if (busy() > 0) { seen = true; idleSince = null; }
@@ -87,6 +90,7 @@ async function watch() {
         osShutdown();
         log('countdown started');
         const end = Date.now() + COUNTDOWN * 1000;
+        put(end);
         let aborted = false;
         while (Date.now() < end + 5000) {
           await sleep(Math.min(2000, POLL));
@@ -98,6 +102,7 @@ async function watch() {
         continue;
       }
     }
+    put();
     await sleep(POLL);
   }
   log('disarmed');
@@ -138,19 +143,75 @@ const installed = () => {
   catch { return false; }
 };
 
+// ---- arm + status, shared by CLI and UI ----
+function arm() {
+  const a = readArmed();
+  if (a && alive(a.pid)) return 'already armed';
+  fs.mkdirSync(HOME, { recursive: true });
+  fs.rmSync(STATE, { force: true });
+  const p = spawn(process.execPath, [SELF, 'watch'], { detached: true, stdio: 'ignore', windowsHide: true });
+  p.unref();
+  fs.writeFileSync(ARMED, JSON.stringify({ pid: p.pid, since: Date.now() }));
+  return `armed (watcher pid ${p.pid}). PC shuts down ${GRACE / 1000}s after all Claude sessions go idle.`;
+}
+function status() {
+  const a = readArmed();
+  const armed = !!(a && alive(a.pid));
+  let st = {};
+  if (armed) try { st = JSON.parse(fs.readFileSync(STATE, 'utf8')); } catch {}
+  const n = busy();
+  const eta = !armed || n ? null : st.shutdownAt ?? (st.idleSince ? st.idleSince + GRACE + COUNTDOWN * 1000 : null);
+  return { armed, pid: a?.pid, hooks: installed(), busy: n, counting: !!st.shutdownAt && !n, eta, now: Date.now(), dry: DRY };
+}
+
+// ---- local web UI: 127.0.0.1 only, POSTs need the per-run token baked into the page ----
+function ui() {
+  const port = env('NIGHT_OWL_PORT', 4747);
+  const url = `http://127.0.0.1:${port}`;
+  const token = randomUUID();
+  const dir = path.dirname(SELF);
+  const assets = { '/logo.png': 'image/png', '/favicon.png': 'image/png', '/banner.webp': 'image/webp' };
+  const actions = { on: arm, off: () => fs.rmSync(ARMED, { force: true }), install };
+  const open = () => {
+    if (process.env.NIGHT_OWL_NO_OPEN) return;
+    const [c, a] = process.platform === 'win32' ? ['cmd', ['/c', 'start', '', url]] : [process.platform === 'darwin' ? 'open' : 'xdg-open', [url]];
+    spawn(c, a, { detached: true, stdio: 'ignore' }).on('error', () => {}).unref();
+  };
+  const srv = http.createServer((req, res) => {
+    const send = (code, type, body) => { res.writeHead(code, { 'content-type': type, 'cache-control': 'no-store' }); res.end(body); };
+    const json = (code, o) => send(code, 'application/json', JSON.stringify(o));
+    try {
+      if (!/^(127\.0\.0\.1|localhost):\d+$/.test(req.headers.host || '')) return json(403, { error: 'forbidden' }); // DNS rebinding
+      const p = req.url.split('?')[0];
+      if (req.method === 'GET' && p === '/') return send(200, 'text/html; charset=utf-8', fs.readFileSync(path.join(dir, 'ui.html'), 'utf8').replace('__TOKEN__', token));
+      if (req.method === 'GET' && Object.hasOwn(assets, p)) return send(200, assets[p], fs.readFileSync(path.join(dir, 'assets', p)));
+      if (req.method === 'GET' && p === '/api/status') return json(200, status());
+      const name = p.startsWith('/api/') ? p.slice(5) : '';
+      if (req.method === 'POST' && Object.hasOwn(actions, name)) {
+        if (req.headers['x-night-owl'] !== token) return json(403, { error: 'forbidden' });
+        actions[name]();
+        return json(200, status());
+      }
+      json(404, { error: 'not found' });
+    } catch (e) { json(500, { error: e.message }); }
+  });
+  srv.on('error', (e) => {
+    if (e.code !== 'EADDRINUSE') throw e;
+    console.log(`already running at ${url}`); open();
+  });
+  srv.listen(port, '127.0.0.1', () => { console.log(`Night Owl UI: ${url}  (Ctrl+C to close; the watcher keeps running)`); open(); });
+}
+
 // ---- CLI ----
 const cmds = {
   hook,
   watch: () => watch(),
   install() { install(); console.log(`hooks installed in ${SETTINGS}\nRestart running Claude sessions so they pick them up.`); },
   uninstall() { uninstall(); console.log('hooks removed'); },
+  ui,
   on() {
-    const a = readArmed();
-    if (a && alive(a.pid)) return console.log('already armed');
     if (!installed()) console.log('warning: hooks not installed. Run: night-owl install');
-    const p = spawn(process.execPath, [SELF, 'watch'], { detached: true, stdio: 'ignore', windowsHide: true });
-    p.unref();
-    console.log(`armed (watcher pid ${p.pid}). PC shuts down ${GRACE / 1000}s after all Claude sessions go idle.`);
+    console.log(arm());
   },
   off() {
     const a = readArmed();
@@ -159,15 +220,16 @@ const cmds = {
   },
   cancel() { cmds.off(); osAbort(); console.log('pending shutdown aborted'); },
   status() {
-    const a = readArmed();
-    console.log(`armed:   ${a && alive(a.pid) ? `yes (pid ${a.pid})` : 'no'}`);
-    console.log(`hooks:   ${installed() ? 'installed' : 'NOT installed (night-owl install)'}`);
-    console.log(`busy:    ${busy()} session(s)`);
+    const s = status();
+    console.log(`armed:   ${s.armed ? `yes (pid ${s.pid})` : 'no'}`);
+    console.log(`hooks:   ${s.hooks ? 'installed' : 'NOT installed (night-owl install)'}`);
+    console.log(`busy:    ${s.busy} session(s)`);
+    if (s.eta) console.log(`shutdown in ${Math.max(0, Math.round((s.eta - s.now) / 1000))}s`);
   },
 };
 const c = cmds[process.argv[2]];
 if (!c) {
-  console.log('usage: night-owl <on|off|cancel|status|install|uninstall>');
+  console.log('usage: night-owl <ui|on|off|cancel|status|install|uninstall>');
   process.exit(process.argv[2] ? 1 : 0);
 }
 try { await c(); } catch (e) { console.error(e.message); process.exit(1); }
