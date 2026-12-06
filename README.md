@@ -34,18 +34,28 @@ It works wherever Claude Code runs: terminal, desktop app (Code tab) and IDE ext
 
 ## Quick start
 
+**As an app (Windows).** Build the single executable once, then double-click it:
+
 ```sh
 git clone https://github.com/sinfoo/night-owl-claude
 cd night-owl-claude
-node night-owl.mjs install   # once: adds the hooks (your settings are backed up)
-node night-owl.mjs ui        # opens the panel at http://127.0.0.1:4747
+npm run build                # creates dist/night-owl.exe (needs Node 25.5+ to build)
 ```
 
-Flip the switch before bed. That is all.
+`night-owl.exe` is everything in one file: the panel, the watcher and the hook handler. Double-click opens the panel in its own window. No browser tab, no console, no internet access; fonts and images are inside the exe. Press **Install** in the Hooks tile the first time, then flip the switch before bed.
 
-> Restart Claude sessions that were already open when you ran `install`, so they load the hooks.
+Move the exe wherever you like. The next time you open it, it re-points the hooks to its new location.
 
-Prefer the terminal? `node night-owl.mjs on` does the same as the switch. `npm link` gives you a global `night-owl` command.
+**From source (any OS with Node 20+).**
+
+```sh
+node night-owl.mjs install   # once: adds the hooks (your settings are backed up)
+node night-owl.mjs ui        # opens the panel
+```
+
+> Restart Claude sessions that were already open when you installed, so they load the hooks.
+
+Prefer the terminal? `node night-owl.mjs on` does the same as the switch.
 
 ## The panel
 
@@ -61,7 +71,7 @@ Prefer the terminal? `node night-owl.mjs on` does the same as the switch. `npm l
 
 | Command | Does |
 |---|---|
-| `ui` | Open the panel. |
+| `ui` | Open the panel (the exe does this when double-clicked). |
 | `on` / `off` | Arm / disarm from the terminal. |
 | `cancel` | Disarm and abort a shutdown that is already counting down. |
 | `status` | Armed? Hooks installed? How many sessions are working? |
@@ -81,14 +91,16 @@ Claude session ──hook──▶ ~/.night-owl/sessions/<id>      (busy marker)
 2. The switch starts a small background watcher. It waits until it has seen Claude work, then until **no** session has been busy for 3 minutes.
 3. It asks the OS to shut down with a 60 second timer. Any new Claude activity in that window aborts it. After a real shutdown it is disarmed, so the next boot is normal.
 
-The whole thing is one file, [`night-owl.mjs`](night-owl.mjs), plus [`ui.html`](ui.html). No dependencies, no build step.
+The whole thing is one file, [`night-owl.mjs`](night-owl.mjs), plus [`ui.html`](ui.html). No dependencies. The exe is the same code packed with Node's single-executable support; the window is drawn by the Edge runtime that ships with Windows.
 
 ## Good to know
 
 - **Other apps are force-closed** by the shutdown. Save your work in them first.
 - **Claude Code only.** Plain chat in the browser or the desktop Chat tab cannot be detected.
 - **Crashed sessions** leave a stale marker. It is ignored after 60 minutes without activity. One tool call that stays silent for longer than that (a huge build) would look finished: raise `NIGHT_OWL_STALE_MIN`.
-- **The panel is local only.** It listens on `127.0.0.1`, and every action needs a token that only the page knows.
+- **The panel is local only.** Nothing is fetched from the internet. It talks to itself on `127.0.0.1`, and every action needs a token that only the page knows.
+- **Closing the panel does not disarm.** The watcher runs on its own; the panel is only the remote control.
+- **The exe is unsigned** and about 100 MB (it carries the Node runtime).
 - **Windows is the tested target.** Linux and macOS call `shutdown -h`, which usually needs root.
 
 ## Settings

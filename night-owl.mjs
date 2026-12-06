@@ -7,6 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
 import { randomUUID } from 'node:crypto';
+import sea from 'node:sea';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
@@ -16,7 +17,10 @@ const ARMED = path.join(HOME, 'armed.json');
 const STATE = path.join(HOME, 'state.json'); // watcher progress, read by the UI
 const LOG = path.join(HOME, 'night-owl.log');
 const SETTINGS = process.env.NIGHT_OWL_SETTINGS || path.join(os.homedir(), '.claude', 'settings.json');
-const SELF = fileURLToPath(import.meta.url);
+const SEA = sea.isSea(); // packaged as a single .exe (npm run build)
+const SELF = SEA ? process.execPath : fileURLToPath(import.meta.url);
+const self = (...args) => (SEA ? args : [SELF, ...args]); // argv to re-run ourselves
+const asset = (name) => (SEA ? Buffer.from(sea.getAsset(name)) : fs.readFileSync(path.join(path.dirname(SELF), name === 'ui.html' ? '' : 'assets', name)));
 const DRY = !!process.env.NIGHT_OWL_DRY;
 const env = (k, d) => Number(process.env[k]) || d;
 const GRACE = env('NIGHT_OWL_GRACE_SEC', 180) * 1000; // idle this long before countdown
@@ -110,8 +114,8 @@ async function watch() {
 
 // ---- hook install into ~/.claude/settings.json ----
 const EVENTS = ['UserPromptSubmit', 'PreToolUse', 'PostToolUse', 'Stop', 'SessionEnd'];
-const cmdLine = `node "${SELF.replace(/\\/g, '/')}" hook`;
-const isOurs = (h) => /night-owl\.mjs" hook$/.test(h?.command || '');
+const cmdLine = `${SEA ? '' : 'node '}"${SELF.replace(/\\/g, '/')}" hook`;
+const isOurs = (h) => /night-owl(\.mjs|\.exe)?" hook$/.test(h?.command || '');
 
 function editSettings(fn) {
   let s = {};
@@ -149,7 +153,7 @@ function arm() {
   if (a && alive(a.pid)) return 'already armed';
   fs.mkdirSync(HOME, { recursive: true });
   fs.rmSync(STATE, { force: true });
-  const p = spawn(process.execPath, [SELF, 'watch'], { detached: true, stdio: 'ignore', windowsHide: true });
+  const p = spawn(process.execPath, self('watch'), { detached: true, stdio: 'ignore', windowsHide: true });
   p.unref();
   fs.writeFileSync(ARMED, JSON.stringify({ pid: p.pid, since: Date.now() }));
   return `armed (watcher pid ${p.pid}). PC shuts down ${GRACE / 1000}s after all Claude sessions go idle.`;
@@ -169,22 +173,31 @@ function ui() {
   const port = env('NIGHT_OWL_PORT', 4747);
   const url = `http://127.0.0.1:${port}`;
   const token = randomUUID();
-  const dir = path.dirname(SELF);
-  const assets = { '/logo.png': 'image/png', '/favicon.png': 'image/png', '/banner.webp': 'image/webp' };
+  const assets = { '/logo.png': 'image/png', '/favicon.png': 'image/png', '/banner.webp': 'image/webp', '/fredoka.woff2': 'font/woff2', '/nunito.woff2': 'font/woff2' };
   const actions = { on: arm, off: () => fs.rmSync(ARMED, { force: true }), install };
   const open = () => {
     if (process.env.NIGHT_OWL_NO_OPEN) return;
-    const [c, a] = process.platform === 'win32' ? ['cmd', ['/c', 'start', '', url]] : [process.platform === 'darwin' ? 'open' : 'xdg-open', [url]];
-    spawn(c, a, { detached: true, stdio: 'ignore' }).on('error', () => {}).unref();
+    // Own chromeless window through the Edge runtime that ships with Windows: no browser tab, own profile.
+    // Closing the window ends this process; the watcher is separate and keeps running.
+    const edge = [process.env['ProgramFiles(x86)'], process.env.ProgramFiles]
+      .map((d) => d && path.join(d, 'Microsoft', 'Edge', 'Application', 'msedge.exe')).find((f) => f && fs.existsSync(f));
+    if (edge) {
+      const args = [`--app=${url}`, '--window-size=500,680', `--user-data-dir=${path.join(HOME, 'window')}`, '--no-first-run', '--no-default-browser-check'];
+      return spawn(edge, args, { stdio: 'ignore' }).on('exit', () => process.exit(0));
+    }
+    // ponytail: no Edge (linux/mac) falls back to the default browser; add a native webview if that matters
+    spawn(process.platform === 'darwin' ? 'open' : 'xdg-open', [url], { detached: true, stdio: 'ignore' }).on('error', () => {}).unref();
   };
+  // hooks installed but pointing at an old location (exe or repo moved): re-point them
+  try { if (installed() && !fs.readFileSync(SETTINGS, 'utf8').includes(JSON.stringify(cmdLine).slice(1, -1))) install(); } catch {}
   const srv = http.createServer((req, res) => {
     const send = (code, type, body) => { res.writeHead(code, { 'content-type': type, 'cache-control': 'no-store' }); res.end(body); };
     const json = (code, o) => send(code, 'application/json', JSON.stringify(o));
     try {
       if (!/^(127\.0\.0\.1|localhost):\d+$/.test(req.headers.host || '')) return json(403, { error: 'forbidden' }); // DNS rebinding
       const p = req.url.split('?')[0];
-      if (req.method === 'GET' && p === '/') return send(200, 'text/html; charset=utf-8', fs.readFileSync(path.join(dir, 'ui.html'), 'utf8').replace('__TOKEN__', token));
-      if (req.method === 'GET' && Object.hasOwn(assets, p)) return send(200, assets[p], fs.readFileSync(path.join(dir, 'assets', p)));
+      if (req.method === 'GET' && p === '/') return send(200, 'text/html; charset=utf-8', asset('ui.html').toString().replace('__TOKEN__', token));
+      if (req.method === 'GET' && Object.hasOwn(assets, p)) return send(200, assets[p], asset(p.slice(1)));
       if (req.method === 'GET' && p === '/api/status') return json(200, status());
       const name = p.startsWith('/api/') ? p.slice(5) : '';
       if (req.method === 'POST' && Object.hasOwn(actions, name)) {
@@ -199,7 +212,7 @@ function ui() {
     if (e.code !== 'EADDRINUSE') throw e;
     console.log(`already running at ${url}`); open();
   });
-  srv.listen(port, '127.0.0.1', () => { console.log(`Night Owl UI: ${url}  (Ctrl+C to close; the watcher keeps running)`); open(); });
+  srv.listen(port, '127.0.0.1', () => { console.log(`Night Owl panel: ${url}  (closing it leaves the watcher running)`); open(); });
 }
 
 // ---- CLI ----
@@ -227,7 +240,7 @@ const cmds = {
     if (s.eta) console.log(`shutdown in ${Math.max(0, Math.round((s.eta - s.now) / 1000))}s`);
   },
 };
-const c = cmds[process.argv[2]];
+const c = cmds[process.argv[2] || (SEA ? 'ui' : '')]; // double-clicked exe = open the panel
 if (!c) {
   console.log('usage: night-owl <ui|on|off|cancel|status|install|uninstall>');
   process.exit(process.argv[2] ? 1 : 0);

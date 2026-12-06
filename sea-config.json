@@ -1,0 +1,14 @@
+{
+  "main": "night-owl.mjs",
+  "mainFormat": "module",
+  "output": "dist/night-owl.exe",
+  "disableExperimentalSEAWarning": true,
+  "assets": {
+    "ui.html": "ui.html",
+    "logo.png": "assets/logo.png",
+    "favicon.png": "assets/favicon.png",
+    "banner.webp": "assets/banner.webp",
+    "fredoka.woff2": "assets/fredoka.woff2",
+    "nunito.woff2": "assets/nunito.woff2"
+  }
+}
