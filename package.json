@@ -1,0 +1,10 @@
+{
+  "name": "night-owl-claude",
+  "version": "0.1.0",
+  "description": "Shut down your PC automatically when all Claude Code sessions finish.",
+  "type": "module",
+  "bin": { "night-owl": "night-owl.mjs" },
+  "scripts": { "test": "node test.mjs" },
+  "license": "MIT",
+  "engines": { "node": ">=18" }
+}
