@@ -34,7 +34,7 @@ It works wherever Claude Code runs: terminal, desktop app (Code tab) and IDE ext
 
 ## Quick start
 
-**As an app (Windows).** Build the single executable once, then double-click it:
+**As an app (Windows).** Download `night-owl.exe` from the [latest release](https://github.com/sinfoo/night-owl-claude/releases/latest) and double-click it. Or build it yourself:
 
 ```sh
 git clone https://github.com/sinfoo/night-owl-claude
