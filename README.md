@@ -1,46 +1,114 @@
-# night-owl-claude
+<p align="center">
+  <img src="assets/banner.webp" alt="A purple owl asleep on a branch under a crescent moon" width="100%">
+</p>
 
-Start a long Claude Code job, go to bed. When **every** session has finished, the PC shuts down. Start it tomorrow and continue.
+<h1 align="center">
+  <img src="assets/logo.png" alt="" width="96"><br>
+  night-owl-claude
+</h1>
 
-Works for Claude Code in the terminal, the desktop app (Code tab) and IDE extensions: they all read `~/.claude/settings.json` hooks. Zero dependencies, just Node 18+.
+<p align="center">
+  <b>Start a long Claude Code job. Go to bed. Your PC shuts itself down when every session is done.</b>
+</p>
 
-## Use
+<p align="center">
+  <img alt="zero dependencies" src="https://img.shields.io/badge/dependencies-0-9b5cff?style=flat-square">
+  <img alt="node 18+" src="https://img.shields.io/badge/node-18%2B-7c3aed?style=flat-square">
+  <img alt="platform" src="https://img.shields.io/badge/platform-Windows-6d28d9?style=flat-square">
+  <img alt="MIT license" src="https://img.shields.io/badge/license-MIT-c79bff?style=flat-square">
+</p>
+
+<p align="center">
+  <img src="assets/ui-off.png" alt="Night Owl switched off: PC stays on" width="32%">
+  <img src="assets/ui-active.png" alt="Night Owl active, watching 2 sessions" width="32%">
+  <img src="assets/ui-countdown.png" alt="Night Owl counting down to shutdown" width="32%">
+</p>
+
+<p align="center"><sub>Off &nbsp;·&nbsp; Active, watching your sessions &nbsp;·&nbsp; Everything finished, counting down</sub></p>
+
+## Why
+
+Claude is halfway through a big refactor and it is 1 am. You either stay up or leave the PC on all night. Night Owl waits for the **last** session to finish, then shuts the machine down. Tomorrow you start the PC and resume the sessions.
+
+It works wherever Claude Code runs: terminal, desktop app (Code tab) and IDE extensions. They all read the same hooks from `~/.claude/settings.json`.
+
+## Quick start
 
 ```sh
-git clone https://github.com/sinfoo/night-owl-claude && cd night-owl-claude
-node night-owl.mjs install     # one time: adds hooks to ~/.claude/settings.json (backup kept)
-node night-owl.mjs on          # arm it, before bed
+git clone https://github.com/sinfoo/night-owl-claude
+cd night-owl-claude
+node night-owl.mjs install   # once: adds the hooks (your settings are backed up)
+node night-owl.mjs ui        # opens the panel at http://127.0.0.1:4747
 ```
 
-Restart already-running Claude sessions once after `install` so they load the hooks. Optional: `npm link` gives you a `night-owl` command.
+Flip the switch before bed. That is all.
+
+> Restart Claude sessions that were already open when you ran `install`, so they load the hooks.
+
+Prefer the terminal? `node night-owl.mjs on` does the same as the switch. `npm link` gives you a global `night-owl` command.
+
+## The panel
+
+| Indicator | Meaning |
+|---|---|
+| **Off** | Nothing happens. PC stays on. |
+| **Active** · Waiting for Claude | Armed, but no session has worked yet. It will never shut down an idle PC you just armed. |
+| **Active** · Watching N sessions | Claude is working. Go to sleep. |
+| **Active** · All quiet | Every session finished. A 3 minute grace timer runs in case one wakes up again. |
+| **Shutdown** | Windows shutdown is counting down (60 s). Flip the switch off to cancel. |
+
+## Commands
 
 | Command | Does |
 |---|---|
-| `on` | Arm. Starts a background watcher. |
-| `off` | Disarm. |
-| `cancel` | Disarm and abort a shutdown already counting down. |
-| `status` | Armed? Hooks installed? How many sessions busy? |
-| `install` / `uninstall` | Add / remove the hooks (other hooks untouched). |
+| `ui` | Open the panel. |
+| `on` / `off` | Arm / disarm from the terminal. |
+| `cancel` | Disarm and abort a shutdown that is already counting down. |
+| `status` | Armed? Hooks installed? How many sessions are working? |
+| `install` / `uninstall` | Add / remove the hooks. Your other hooks are left alone. |
 
 ## How it works
 
-1. Hooks (`UserPromptSubmit`, `PreToolUse`, `PostToolUse`) mark a session busy; `Stop` and `SessionEnd` clear it. Markers live in `~/.night-owl/sessions/`.
-2. The watcher, once armed, waits until it has seen Claude work, then until **no** session is busy for 3 minutes (covers background tasks that wake Claude again).
-3. It runs `shutdown /s /t 60`. Any new activity during the countdown aborts it. One-shot: it disarms after shutting down.
+```
+Claude session ──hook──▶ ~/.night-owl/sessions/<id>      (busy marker)
+                              │
+                 watcher polls every 10 s
+                              │
+        no markers for 3 min ─┴─▶ shutdown /s /t 60 ──▶ new activity? abort
+```
 
-Arm it *after* starting work, or before, both fine. Armed with no Claude activity ever seen = never shuts down.
+1. `UserPromptSubmit`, `PreToolUse` and `PostToolUse` hooks mark a session busy. `Stop` and `SessionEnd` clear it.
+2. The switch starts a small background watcher. It waits until it has seen Claude work, then until **no** session has been busy for 3 minutes.
+3. It asks the OS to shut down with a 60 second timer. Any new Claude activity in that window aborts it. After a real shutdown it is disarmed, so the next boot is normal.
 
-## Safety
+The whole thing is one file, [`night-owl.mjs`](night-owl.mjs), plus [`ui.html`](ui.html). No dependencies, no build step.
 
-- Shutdown **force-closes other apps** (Windows `/t` implies `/f`). Save other work first.
-- A crashed session leaves a stale marker; it is ignored after 60 min without activity. A single tool call (build, test run) silent for >60 min would look idle: raise `NIGHT_OWL_STALE_MIN`.
-- Plain Claude chat in the browser/desktop Chat tab cannot be detected, only Claude Code.
-- Windows is the tested target. Linux/macOS call `shutdown -h +N`, which usually needs root.
+## Good to know
 
-## Settings (env vars)
+- **Other apps are force-closed** by the shutdown. Save your work in them first.
+- **Claude Code only.** Plain chat in the browser or the desktop Chat tab cannot be detected.
+- **Crashed sessions** leave a stale marker. It is ignored after 60 minutes without activity. One tool call that stays silent for longer than that (a huge build) would look finished: raise `NIGHT_OWL_STALE_MIN`.
+- **The panel is local only.** It listens on `127.0.0.1`, and every action needs a token that only the page knows.
+- **Windows is the tested target.** Linux and macOS call `shutdown -h`, which usually needs root.
 
-`NIGHT_OWL_GRACE_SEC` (180), `NIGHT_OWL_COUNTDOWN_SEC` (60), `NIGHT_OWL_STALE_MIN` (60), `NIGHT_OWL_POLL_SEC` (10), `NIGHT_OWL_DRY=1` (log instead of shutting down). Log: `~/.night-owl/night-owl.log`.
+## Settings
 
-`npm test` runs a dry-run self-check.
+Environment variables, read when you arm:
 
-MIT
+| Variable | Default | Meaning |
+|---|---|---|
+| `NIGHT_OWL_GRACE_SEC` | `180` | Idle time before the countdown starts |
+| `NIGHT_OWL_COUNTDOWN_SEC` | `60` | OS shutdown timer |
+| `NIGHT_OWL_STALE_MIN` | `60` | Age at which a silent session counts as dead |
+| `NIGHT_OWL_PORT` | `4747` | Panel port |
+| `NIGHT_OWL_DRY` | off | Set to `1` to log instead of shutting down |
+
+Log file: `~/.night-owl/night-owl.log`. Try it safely first with `NIGHT_OWL_DRY=1`.
+
+## Development
+
+```sh
+npm test   # dry-run self-check: hooks, watcher, panel API. Never shuts anything down.
+```
+
+<p align="center"><sub>MIT · sleep well</sub></p>
