@@ -1,7 +1,7 @@
 #!/usr/bin/env node
-// night-owl-claude: shut the PC down once every Claude Code session has gone idle.
+// night-owl-claude: shut the PC down (or put it to sleep) once every Claude Code session has finished.
 // Zero deps. Claude Code hooks (terminal, desktop app, IDE) write a per-session
-// "busy" marker; a detached watcher shuts down when all markers are gone.
+// "busy" marker; a detached watcher acts when all markers are gone.
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -15,6 +15,7 @@ const HOME = process.env.NIGHT_OWL_HOME || path.join(os.homedir(), '.night-owl')
 const SESS = path.join(HOME, 'sessions');
 const ARMED = path.join(HOME, 'armed.json');
 const STATE = path.join(HOME, 'state.json'); // watcher progress, read by the UI
+const CONF = path.join(HOME, 'config.json'); // { action: 'shutdown' | 'sleep' }
 const LOG = path.join(HOME, 'night-owl.log');
 const SETTINGS = process.env.NIGHT_OWL_SETTINGS || path.join(os.homedir(), '.claude', 'settings.json');
 const SEA = sea.isSea(); // packaged as a single .exe (npm run build)
@@ -25,6 +26,7 @@ const DRY = !!process.env.NIGHT_OWL_DRY;
 const env = (k, d) => Number(process.env[k]) || d;
 const GRACE = env('NIGHT_OWL_GRACE_SEC', 180) * 1000; // idle this long before countdown
 const STALE = env('NIGHT_OWL_STALE_MIN', 60) * 60000; // ignore markers older than this (crashed sessions)
+const BG_MAX = env('NIGHT_OWL_BG_MAX_MIN', 480) * 60000; // longest we wait on a background task that never reports back
 const COUNTDOWN = env('NIGHT_OWL_COUNTDOWN_SEC', 60); // OS shutdown timer, abortable
 const POLL = env('NIGHT_OWL_POLL_SEC', 10) * 1000;
 
@@ -32,6 +34,29 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const log = (m) => { try { fs.mkdirSync(HOME, { recursive: true }); fs.appendFileSync(LOG, `${new Date().toISOString()} ${m}\n`); } catch {} };
 const readArmed = () => { try { return JSON.parse(fs.readFileSync(ARMED, 'utf8')); } catch { return null; } };
 const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+const action = () => { try { return JSON.parse(fs.readFileSync(CONF, 'utf8')).action === 'sleep' ? 'sleep' : 'shutdown'; } catch { return 'shutdown'; } };
+const setAction = (a) => { fs.mkdirSync(HOME, { recursive: true }); fs.writeFileSync(CONF, JSON.stringify({ action: a === 'sleep' ? 'sleep' : 'shutdown' })); };
+
+// ---- background tasks still running when a turn ends ----
+// Claude can end its turn while a background command or async agent keeps working, then gets woken by its
+// result. "Stop" alone is therefore not "finished". The transcript records each start (top-level
+// toolUseResult.backgroundTaskId, or an async_launched agentId) and each end (a task-notification with a
+// <status>). Started minus ended = still running.
+function pendingTasks(transcript) {
+  let raw;
+  try { raw = fs.readFileSync(transcript, 'utf8'); } catch { return 0; }
+  const boot = Date.now() - os.uptime() * 1000; // tasks from before the last boot died with it
+  const running = new Set();
+  for (const l of raw.split('\n')) {
+    // unescaped quotes = real top-level fields, not text quoted inside a message
+    const id = l.match(/"backgroundTaskId":"(\w+)"/)?.[1] ?? (l.includes('"status":"async_launched"') ? l.match(/"agentId":"(\w+)"/)?.[1] : undefined);
+    if (id && Date.parse(l.match(/"timestamp":"([^"]+)"/)?.[1]) > boot) running.add(id);
+    for (const n of l.matchAll(/<task-notification>(.*?)<\/task-notification>/g)) {
+      if (/<status>\w+<\/status>/.test(n[1])) running.delete(n[1].match(/<task-id>(\w+)<\/task-id>/)?.[1]);
+    }
+  }
+  return running.size;
+}
 
 // ---- hook: called by Claude Code, JSON event on stdin. Must be fast + silent. ----
 function hook() {
@@ -44,28 +69,34 @@ function hook() {
     const f = path.join(SESS, id);
     try {
       fs.mkdirSync(SESS, { recursive: true });
-      if (e.hook_event_name === 'Stop' || e.hook_event_name === 'SessionEnd') fs.rmSync(f, { force: true });
+      const waiting = e.hook_event_name === 'Stop' && pendingTasks(e.transcript_path);
+      if (waiting) fs.writeFileSync(f, `bg ${waiting}`); // turn over, background work is not
+      else if (e.hook_event_name === 'Stop' || e.hook_event_name === 'SessionEnd') fs.rmSync(f, { force: true });
       else fs.writeFileSync(f, String(Date.now())); // mtime = last activity
     } catch {}
   });
 }
 
-// ---- busy sessions = fresh markers ----
-function busy() {
+// ---- busy sessions = fresh markers. `bg` = how many of them only wait on background tasks ----
+function sessions() {
   let n = 0;
+  let bg = 0;
   let files = [];
   try { files = fs.readdirSync(SESS); } catch {}
   for (const f of files) {
     const p = path.join(SESS, f);
     try {
-      if (Date.now() - fs.statSync(p).mtimeMs < STALE) n++;
-      else fs.rmSync(p, { force: true });
+      const waiting = fs.readFileSync(p, 'utf8').startsWith('bg');
+      if (Date.now() - fs.statSync(p).mtimeMs >= (waiting ? BG_MAX : STALE)) { fs.rmSync(p, { force: true }); continue; }
+      n++;
+      if (waiting) bg++;
     } catch {}
   }
-  return n;
+  return { n, bg };
 }
+const busy = () => sessions().n;
 
-// ---- OS shutdown ----
+// ---- OS shutdown / sleep ----
 function osShutdown() {
   if (DRY) return log('[dry] shutdown requested');
   const msg = 'night-owl-claude: all Claude sessions finished. Run "night-owl cancel" to abort.';
@@ -76,6 +107,14 @@ function osAbort() {
   if (DRY) return log('[dry] shutdown aborted');
   if (process.platform === 'win32') spawnSync('shutdown', ['/a']);
   else spawnSync('shutdown', ['-c']);
+}
+
+function osSleep() {
+  if (DRY) return log('[dry] sleep requested');
+  // SetSuspendState('Suspend') sleeps even when hibernation is on (rundll32 powrprof would hibernate instead)
+  if (process.platform === 'win32') spawnSync('powershell', ['-NoProfile', '-Command', "Add-Type -AssemblyName System.Windows.Forms; [void][System.Windows.Forms.Application]::SetSuspendState('Suspend', $false, $false)"], { windowsHide: true });
+  else if (process.platform === 'darwin') spawnSync('pmset', ['sleepnow']);
+  else spawnSync('systemctl', ['suspend']);
 }
 
 // ---- watcher (detached background process) ----
@@ -91,16 +130,22 @@ async function watch() {
     else if (seen) {
       idleSince ??= Date.now();
       if (Date.now() - idleSince >= GRACE) {
-        osShutdown();
-        log('countdown started');
+        const act = action(); // shutdown uses the OS timer (visible, abortable); sleep has none, so we count down ourselves
+        if (act === 'shutdown') osShutdown();
+        log(`countdown started (${act})`);
         const end = Date.now() + COUNTDOWN * 1000;
         put(end);
         let aborted = false;
-        while (Date.now() < end + 5000) {
+        while (Date.now() < end + (act === 'shutdown' ? 5000 : 0)) { // shutdown: stay alive past the OS timer so we can still abort it
           await sleep(Math.min(2000, POLL));
-          if (!armed() || busy() > 0) { osAbort(); aborted = true; break; }
+          if (!armed() || busy() > 0) { if (act === 'shutdown') osAbort(); aborted = true; break; }
         }
-        if (!aborted) { fs.rmSync(ARMED, { force: true }); log('shutting down'); return; }
+        if (!aborted) {
+          fs.rmSync(ARMED, { force: true }); // one-shot: disarmed at next boot or wake
+          log(act === 'sleep' ? 'going to sleep' : 'shutting down');
+          if (act === 'sleep') osSleep();
+          return;
+        }
         log('countdown aborted: activity or disarm');
         idleSince = null;
         continue;
@@ -156,16 +201,16 @@ function arm() {
   const p = spawn(process.execPath, self('watch'), { detached: true, stdio: 'ignore', windowsHide: true });
   p.unref();
   fs.writeFileSync(ARMED, JSON.stringify({ pid: p.pid, since: Date.now() }));
-  return `armed (watcher pid ${p.pid}). PC shuts down ${GRACE / 1000}s after all Claude sessions go idle.`;
+  return `armed (watcher pid ${p.pid}). PC ${action() === 'sleep' ? 'sleeps' : 'shuts down'} ${GRACE / 1000}s after all Claude sessions finish.`;
 }
 function status() {
   const a = readArmed();
   const armed = !!(a && alive(a.pid));
   let st = {};
   if (armed) try { st = JSON.parse(fs.readFileSync(STATE, 'utf8')); } catch {}
-  const n = busy();
+  const { n, bg } = sessions();
   const eta = !armed || n ? null : st.shutdownAt ?? (st.idleSince ? st.idleSince + GRACE + COUNTDOWN * 1000 : null);
-  return { armed, pid: a?.pid, hooks: installed(), busy: n, counting: !!st.shutdownAt && !n, eta, now: Date.now(), dry: DRY };
+  return { armed, pid: a?.pid, hooks: installed(), action: action(), busy: n, waiting: bg, counting: !!st.shutdownAt && !n, eta, now: Date.now(), dry: DRY };
 }
 
 // ---- local web UI: 127.0.0.1 only, POSTs need the per-run token baked into the page ----
@@ -174,7 +219,7 @@ function ui() {
   const url = `http://127.0.0.1:${port}`;
   const token = randomUUID();
   const assets = { '/logo.png': 'image/png', '/favicon.png': 'image/png', '/banner.webp': 'image/webp', '/fredoka.woff2': 'font/woff2', '/nunito.woff2': 'font/woff2' };
-  const actions = { on: arm, off: () => fs.rmSync(ARMED, { force: true }), install };
+  const actions = { on: arm, off: () => fs.rmSync(ARMED, { force: true }), install, sleep: () => setAction('sleep'), shutdown: () => setAction('shutdown') };
   const open = () => {
     if (process.env.NIGHT_OWL_NO_OPEN) return;
     // Own chromeless window through the Edge runtime that ships with Windows: no browser tab, own profile.
@@ -182,7 +227,7 @@ function ui() {
     const edge = [process.env['ProgramFiles(x86)'], process.env.ProgramFiles]
       .map((d) => d && path.join(d, 'Microsoft', 'Edge', 'Application', 'msedge.exe')).find((f) => f && fs.existsSync(f));
     if (edge) {
-      const args = [`--app=${url}`, '--window-size=500,680', `--user-data-dir=${path.join(HOME, 'window')}`, '--no-first-run', '--no-default-browser-check'];
+      const args = [`--app=${url}`, '--window-size=500,740', `--user-data-dir=${path.join(HOME, 'window')}`, '--no-first-run', '--no-default-browser-check'];
       return spawn(edge, args, { stdio: 'ignore' }).on('exit', () => process.exit(0));
     }
     // ponytail: no Edge (linux/mac) falls back to the default browser; add a native webview if that matters
@@ -232,17 +277,24 @@ const cmds = {
     console.log(a ? 'disarmed' : 'was not armed');
   },
   cancel() { cmds.off(); osAbort(); console.log('pending shutdown aborted'); },
+  mode() {
+    const a = process.argv[3];
+    if (a !== 'sleep' && a !== 'shutdown') throw new Error('usage: night-owl mode <shutdown|sleep>');
+    setAction(a);
+    console.log(`when Claude finishes: ${a}`);
+  },
   status() {
     const s = status();
     console.log(`armed:   ${s.armed ? `yes (pid ${s.pid})` : 'no'}`);
     console.log(`hooks:   ${s.hooks ? 'installed' : 'NOT installed (night-owl install)'}`);
-    console.log(`busy:    ${s.busy} session(s)`);
-    if (s.eta) console.log(`shutdown in ${Math.max(0, Math.round((s.eta - s.now) / 1000))}s`);
+    console.log(`mode:    ${s.action}`);
+    console.log(`busy:    ${s.busy} session(s)${s.waiting ? `, ${s.waiting} waiting on background tasks` : ''}`);
+    if (s.eta) console.log(`${s.action} in ${Math.max(0, Math.round((s.eta - s.now) / 1000))}s`);
   },
 };
 const c = cmds[process.argv[2] || (SEA ? 'ui' : '')]; // double-clicked exe = open the panel
 if (!c) {
-  console.log('usage: night-owl <ui|on|off|cancel|status|install|uninstall>');
+  console.log('usage: night-owl <ui|on|off|cancel|status|mode <shutdown|sleep>|install|uninstall>');
   process.exit(process.argv[2] ? 1 : 0);
 }
 try { await c(); } catch (e) { console.error(e.message); process.exit(1); }

@@ -8,7 +8,7 @@
 </h1>
 
 <p align="center">
-  <b>Start a long Claude Code job. Go to bed. Your PC shuts itself down when every session is done.</b>
+  <b>Start a long Claude Code job. Go to bed. Your PC shuts down, or sleeps, when every session is done.</b>
 </p>
 
 <p align="center">
@@ -24,11 +24,11 @@
   <img src="assets/ui-countdown.png" alt="Night Owl counting down to shutdown" width="32%">
 </p>
 
-<p align="center"><sub>Off &nbsp;·&nbsp; Active, watching your sessions &nbsp;·&nbsp; Everything finished, counting down</sub></p>
+<p align="center"><sub>Off &nbsp;·&nbsp; Active, watching your sessions &nbsp;·&nbsp; Everything finished, counting down to sleep</sub></p>
 
 ## Why
 
-Claude is halfway through a big refactor and it is 1 am. You either stay up or leave the PC on all night. Night Owl waits for the **last** session to finish, then shuts the machine down. Tomorrow you start the PC and resume the sessions.
+Claude is halfway through a big refactor and it is 1 am. You either stay up or leave the PC on all night. Night Owl waits for the **last** session to finish, then shuts the machine down or puts it to sleep, your choice. Tomorrow you resume the sessions.
 
 It works wherever Claude Code runs: terminal, desktop app (Code tab) and IDE extensions. They all read the same hooks from `~/.claude/settings.json`.
 
@@ -64,8 +64,11 @@ Prefer the terminal? `node night-owl.mjs on` does the same as the switch.
 | **Off** | Nothing happens. PC stays on. |
 | **Active** · Waiting for Claude | Armed, but no session has worked yet. It will never shut down an idle PC you just armed. |
 | **Active** · Watching N sessions | Claude is working. Go to sleep. |
+| **Active** · Waiting on background tasks | Claude ended its turn, but a background command or agent it started is still running. Not finished, so nothing happens. |
 | **Active** · All quiet | Every session finished. A 3 minute grace timer runs in case one wakes up again. |
-| **Shutdown** | Windows shutdown is counting down (60 s). Flip the switch off to cancel. |
+| **Shutdown** / **Sleep** | Counting down (60 s). Flip the switch off to cancel. |
+
+**Shut down or Sleep.** Pick with the two buttons under the switch. Shut down closes everything; Sleep keeps your apps and sessions open and wakes in seconds.
 
 ## Commands
 
@@ -73,6 +76,7 @@ Prefer the terminal? `node night-owl.mjs on` does the same as the switch.
 |---|---|
 | `ui` | Open the panel (the exe does this when double-clicked). |
 | `on` / `off` | Arm / disarm from the terminal. |
+| `mode shutdown` / `mode sleep` | Choose what happens when Claude finishes. |
 | `cancel` | Disarm and abort a shutdown that is already counting down. |
 | `status` | Armed? Hooks installed? How many sessions are working? |
 | `install` / `uninstall` | Add / remove the hooks. Your other hooks are left alone. |
@@ -89,7 +93,8 @@ Claude session ──hook──▶ ~/.night-owl/sessions/<id>      (busy marker)
 
 1. `UserPromptSubmit`, `PreToolUse` and `PostToolUse` hooks mark a session busy. `Stop` and `SessionEnd` clear it.
 2. The switch starts a small background watcher. It waits until it has seen Claude work, then until **no** session has been busy for 3 minutes.
-3. It asks the OS to shut down with a 60 second timer. Any new Claude activity in that window aborts it. After a real shutdown it is disarmed, so the next boot is normal.
+3. A turn that ends while background work is still running does not count as finished. The `Stop` hook reads the session transcript: background tasks started, minus those that reported back, is what is still running.
+4. It asks the OS to shut down with a 60 second timer (in Sleep mode it counts down itself, then suspends). Any new Claude activity in that window aborts it. After a real shutdown it is disarmed, so the next boot is normal.
 
 The whole thing is one file, [`night-owl.mjs`](night-owl.mjs), plus [`ui.html`](ui.html). No dependencies. The exe is the same code packed with Node's single-executable support; the window is drawn by the Edge runtime that ships with Windows.
 
@@ -97,6 +102,7 @@ The whole thing is one file, [`night-owl.mjs`](night-owl.mjs), plus [`ui.html`](
 
 - **Other apps are force-closed** by the shutdown. Save your work in them first.
 - **Claude Code only.** Plain chat in the browser or the desktop Chat tab cannot be detected.
+- **Background tasks that never end** (a dev server Claude left running) hold the PC awake for up to 8 hours, then are ignored. The panel shows "Waiting on background tasks" so you can see why. Change with `NIGHT_OWL_BG_MAX_MIN`.
 - **Crashed sessions** leave a stale marker. It is ignored after 60 minutes without activity. One tool call that stays silent for longer than that (a huge build) would look finished: raise `NIGHT_OWL_STALE_MIN`.
 - **The panel is local only.** Nothing is fetched from the internet. It talks to itself on `127.0.0.1`, and every action needs a token that only the page knows.
 - **Closing the panel does not disarm.** The watcher runs on its own; the panel is only the remote control.
@@ -112,6 +118,7 @@ Environment variables, read when you arm:
 | `NIGHT_OWL_GRACE_SEC` | `180` | Idle time before the countdown starts |
 | `NIGHT_OWL_COUNTDOWN_SEC` | `60` | OS shutdown timer |
 | `NIGHT_OWL_STALE_MIN` | `60` | Age at which a silent session counts as dead |
+| `NIGHT_OWL_BG_MAX_MIN` | `480` | Longest wait for a background task that never reports back |
 | `NIGHT_OWL_PORT` | `4747` | Panel port |
 | `NIGHT_OWL_DRY` | off | Set to `1` to log instead of shutting down |
 

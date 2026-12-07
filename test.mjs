@@ -41,12 +41,37 @@ await sleep(3000);
 event('Stop', 'a');
 await sleep(4000);
 assert.ok(!log().includes('shutdown requested'), 'b still busy');
-event('Stop', 'b');
+// b ends its turn while a background command still runs: not finished, must not shut down
+const transcript = path.join(tmp, 'b.jsonl');
+const line = (o) => fs.appendFileSync(transcript, JSON.stringify(o) + '\n');
+line({ type: 'user', timestamp: '2000-01-01T00:00:00Z', toolUseResult: { backgroundTaskId: 'beforeboot' } }); // died with an earlier boot
+line({ type: 'user', timestamp: new Date().toISOString(), toolUseResult: { stdout: '', backgroundTaskId: 'bgtask1' } });
+const stopB = () => run(['hook'], JSON.stringify({ hook_event_name: 'Stop', session_id: 'b', transcript_path: transcript }));
+stopB();
+assert.match(run(['status']).stdout, /busy:\s+1 session\(s\), 1 waiting on background tasks/);
+await sleep(6000);
+assert.ok(!log().includes('shutdown requested'), 'b waits on a background task');
+// the task reports back, Claude wakes, then really finishes
+line({ type: 'queue-operation', content: '<task-notification>\n<task-id>bgtask1</task-id>\n<status>completed</status>\n</task-notification>' });
+event('UserPromptSubmit', 'b');
+stopB();
 await sleep(5000);
 assert.ok(log().includes('shutdown requested'), 'should fire after grace');
 await sleep(7000);
 assert.ok(log().includes('shutting down'));
 run(['off']);
+
+// sleep mode: same flow, sleeps instead of shutting down
+run(['mode', 'sleep']);
+run(['on']);
+event('UserPromptSubmit', 'a');
+await sleep(2000);
+event('Stop', 'a');
+await sleep(9000);
+assert.ok(log().includes('sleep requested'), 'should sleep after grace + countdown');
+assert.equal(log().split('shutdown requested').length - 1, 1, 'sleep mode must not call shutdown');
+run(['off']);
+run(['mode', 'shutdown']);
 
 // UI: serves page, rejects POST without token, arms with it
 const PORT = 47470 + (process.pid % 100);
