@@ -64,7 +64,19 @@
   .on .sw { background: var(--violet); }
   .on .sw::after { transform: translateX(26px); background: #fff; box-shadow: 0 0 14px #fff9; }
 
-  .seg { display: grid; grid-template-columns: 1fr 1fr; gap: 4px; margin-top: 10px; padding: 4px; border-radius: 16px; background: #0b041f66; border: 1px solid #ffffff14; }
+  .opts { margin-top: 10px; border-radius: 16px; background: #0b041f66; border: 1px solid #ffffff14; }
+  .opts summary { cursor: pointer; padding: 11px 14px; font: 800 10.5px/1 Nunito, sans-serif; letter-spacing: .12em; text-transform: uppercase; color: var(--dim); border-radius: 16px; }
+  .opts summary:hover { color: var(--soft); }
+  .opts summary:focus-visible, .opts input:focus-visible, .link:focus-visible { outline: 2px solid var(--glow); outline-offset: 2px; }
+  .opts .in { padding: 0 14px 12px; display: grid; gap: 10px; }
+  .opts label { display: grid; grid-template-columns: 1fr 150px; align-items: center; gap: 10px; font-weight: 800; font-size: 13.5px; }
+  .opts label em { display: block; font-style: normal; font-weight: 500; font-size: 12px; color: var(--dim); }
+  .opts input { font: inherit; font-weight: 700; color: var(--ink); background: #0b041f; border: 1px solid var(--line); border-radius: 10px; padding: 7px 9px; width: 100%; color-scheme: dark; }
+  .link { all: unset; cursor: pointer; white-space: nowrap; flex: none; font-weight: 800; font-size: 13px; color: var(--glow); border-radius: 6px; }
+  .link[disabled] { color: var(--dim); cursor: default; }
+  .opts p { font-size: 12.5px; color: var(--soft); display: flex; justify-content: space-between; gap: 10px; }
+  #report { margin: 0; padding: 0 14px 12px; font: 500 12px/1.6 ui-monospace, Consolas, monospace; color: var(--soft); white-space: pre-wrap; overflow-wrap: anywhere; max-height: 190px; overflow: auto; }
+  .seg { display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px; margin-top: 10px; padding: 4px; border-radius: 16px; background: #0b041f66; border: 1px solid #ffffff14; }
   .seg button { all: unset; box-sizing: border-box; text-align: center; padding: 9px 0; border-radius: 12px; cursor: pointer; font-weight: 800; font-size: 13.5px; color: var(--dim); transition: background .2s, color .2s; }
   .seg button:hover { color: var(--soft); }
   .seg button[aria-checked="true"] { background: #9b5cff59; color: var(--ink); box-shadow: inset 0 0 0 1px #c79bff66; }
@@ -98,7 +110,20 @@
     <div class="seg" role="radiogroup" aria-label="What to do when Claude finishes">
       <button role="radio" id="m-shutdown" aria-checked="true">Shut down</button>
       <button role="radio" id="m-sleep" aria-checked="false">Sleep</button>
+      <button role="radio" id="m-hibernate" aria-checked="false">Hibernate</button>
     </div>
+    <details class="opts">
+      <summary>Options</summary>
+      <div class="in">
+        <label><span>Latest by<em>Acts at this time even if Claude is still working</em></span><input type="time" id="deadline"></label>
+        <label><span>Phone ping<em>Topic name in the free ntfy app</em></span><input id="ntfy" maxlength="64" placeholder="off" autocomplete="off" spellcheck="false"></label>
+        <p><span id="lim"></span><button class="link" id="cal">Measure idle PC</button></p>
+      </div>
+    </details>
+    <details class="opts">
+      <summary id="rep-title">Last run</summary>
+      <pre id="report"></pre>
+    </details>
     <dl class="stats">
       <div class="stat"><dt>Working</dt><dd id="busy">0</dd></div>
       <div class="stat"><dt id="eta-label">Shutdown</dt><dd id="eta">–</dd></div>
@@ -115,9 +140,15 @@ let armed = false;
 function render(s) {
   armed = s.armed;
   const left = s.eta ? mmss(s.eta - s.now) : null;
-  const nap = s.action === 'sleep';
+  const nap = s.action !== 'shutdown';
+  const hhmm = (t) => new Date(t).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false });
+  for (const k of ['deadline', 'ntfy']) if (document.activeElement !== $(k)) $(k).value = s[k];
+  $('lim').textContent = s.calibrating ? 'Measuring. Leave the PC alone…' : `PC counts as working above ${s.limit.cpu}% CPU or ${s.limit.gpu}% GPU`;
+  $('cal').disabled = s.calibrating;
+  $('rep-title').textContent = s.armed ? 'This run' : 'Last run';
+  $('report').textContent = s.report.length ? s.report.map((x) => `${hhmm(x.t)}  ${x.m}`).join('\n') : 'No run yet.';
   const loadTxt = s.cpu == null ? '' : `CPU ${s.cpu}%` + (s.gpu == null ? '' : `, GPU ${s.gpu}%`);
-  const [Verb, verb, noun, doing] = nap ? ['Sleep', 'sleep', 'Sleep', 'Going to sleep'] : ['Shut down', 'shut down', 'Shutdown', 'Shutting down'];
+  const [Verb, verb, noun, doing] = { sleep: ['Sleep', 'sleep', 'Sleep', 'Going to sleep'], hibernate: ['Hibernate', 'hibernate', 'Hibernate', 'Hibernating'], shutdown: ['Shut down', 'shut down', 'Shutdown', 'Shutting down'] }[s.action];
   const bg = s.waiting ? ` ${s.waiting} of them ended the turn but still ${s.waiting === 1 ? 'has' : 'have'} background tasks running.` : '';
   $('card').className = 'card' + (s.armed ? ' on' : '') + (s.counting ? ' counting' : '');
   $('toggle').setAttribute('aria-checked', s.armed);
@@ -133,12 +164,11 @@ function render(s) {
     : ['Waiting for Claude', 'Nothing has run since you turned this on. It will not act until Claude has worked.'];
   $('title').innerHTML = title;
   $('sub').textContent = sub;
-  $('hint').textContent = s.armed ? 'On. Turn off to keep the PC awake' : 'Turn on before you go to bed';
+  $('hint').textContent = !s.armed ? 'Turn on before you go to bed' : s.deadlineAt ? `On. At ${hhmm(s.deadlineAt)} at the latest` : 'On. Turn off to keep the PC awake';
   $('what').textContent = `${Verb} when Claude finishes`;
-  $('m-shutdown').setAttribute('aria-checked', !nap);
-  $('m-sleep').setAttribute('aria-checked', nap);
+  for (const m of ['shutdown', 'sleep', 'hibernate']) $('m-' + m).setAttribute('aria-checked', s.action === m);
   $('eta-label').textContent = noun;
-  $('note').textContent = nap ? 'Sleep keeps your apps and sessions open.' : 'Shutdown force-closes other apps. Save your work.';
+  $('note').textContent = s.action === 'hibernate' ? 'Hibernate saves everything to disk, then powers off.' : nap ? 'Sleep keeps your apps and sessions open.' : 'Shutdown force-closes other apps. Save your work.';
   $('busy').textContent = s.busy;
   $('eta').textContent = left || '–';
   $('hooks').className = s.hooks ? '' : 'warn';
@@ -146,17 +176,17 @@ function render(s) {
   $('dry').textContent = s.dry ? 'Dry run' : s.armed ? loadTxt : '';
   document.title = s.counting ? `${left} · Night Owl` : s.armed ? 'Active · Night Owl' : 'Night Owl';
 }
-async function api(path, method = 'GET') {
-  try {
-    const r = await fetch('/api/' + path, { method, headers: { 'x-night-owl': '__TOKEN__' } });
-    const s = await r.json();
-    if (s.error) throw new Error(s.error);
-    render(s);
-  } catch (e) { $('pill').textContent = 'Offline'; $('sub').textContent = e.message.includes('fetch') ? 'Lost the Night Owl process. Run "night-owl ui" again.' : e.message; }
+async function api(path, method = 'GET', body) {
+  let r;
+  try { r = await fetch('/api/' + path, { method, headers: { 'x-night-owl': '__TOKEN__' }, body: body && JSON.stringify(body) }); }
+  catch { $('pill').textContent = 'Offline'; $('sub').textContent = 'Lost the Night Owl process. Open Night Owl again.'; return; }
+  const s = await r.json();
+  if (s.error) $('sub').textContent = s.error; else render(s);
 }
 $('toggle').onclick = () => api(armed ? 'off' : 'on', 'POST');
-$('m-shutdown').onclick = () => api('shutdown', 'POST');
-$('m-sleep').onclick = () => api('sleep', 'POST');
+for (const m of ['shutdown', 'sleep', 'hibernate']) $('m-' + m).onclick = () => api(m, 'POST');
+for (const k of ['deadline', 'ntfy']) $(k).onchange = () => api('set', 'POST', { [k]: $(k).value.trim() });
+$('cal').onclick = () => api('calibrate', 'POST');
 document.addEventListener('click', (e) => { if (e.target.id === 'install') api('install', 'POST'); });
 api('status');
 setInterval(() => api('status'), 1000);

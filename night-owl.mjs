@@ -28,17 +28,67 @@ const GRACE = env('NIGHT_OWL_GRACE_SEC', 180) * 1000; // idle this long before c
 const STALE = env('NIGHT_OWL_STALE_MIN', 60) * 60000; // ignore markers older than this (crashed sessions)
 const BG_MAX = env('NIGHT_OWL_BG_MAX_MIN', 480) * 60000; // longest we wait on a background task that never reports back
 const QUIET = env('NIGHT_OWL_QUIET_MIN', 10) * 60000; // PC calm this long = pending background tasks are leftovers
-const BUSY_CPU = env('NIGHT_OWL_BUSY_CPU', 20); // average % over the quiet window that counts as working
-const BUSY_GPU = env('NIGHT_OWL_BUSY_GPU', 20);
 const COUNTDOWN = env('NIGHT_OWL_COUNTDOWN_SEC', 60); // OS shutdown timer, abortable
 const POLL = env('NIGHT_OWL_POLL_SEC', 10) * 1000;
+const CAL = env('NIGHT_OWL_CAL_SEC', 60); // how long "calibrate" measures the idle PC
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const log = (m) => { try { fs.mkdirSync(HOME, { recursive: true }); fs.appendFileSync(LOG, `${new Date().toISOString()} ${m}\n`); } catch {} };
 const readArmed = () => { try { return JSON.parse(fs.readFileSync(ARMED, 'utf8')); } catch { return null; } };
 const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
-const action = () => { try { return JSON.parse(fs.readFileSync(CONF, 'utf8')).action === 'sleep' ? 'sleep' : 'shutdown'; } catch { return 'shutdown'; } };
-const setAction = (a) => { fs.mkdirSync(HOME, { recursive: true }); fs.writeFileSync(CONF, JSON.stringify({ action: a === 'sleep' ? 'sleep' : 'shutdown' })); };
+const conf = () => { try { return JSON.parse(fs.readFileSync(CONF, 'utf8')) || {}; } catch { return {}; } };
+const setConf = (patch) => { fs.mkdirSync(HOME, { recursive: true }); fs.writeFileSync(CONF, JSON.stringify({ ...conf(), ...patch })); };
+const ACTIONS = { shutdown: 'shut down', sleep: 'sleep', hibernate: 'hibernate' };
+const action = () => (Object.hasOwn(ACTIONS, conf().action) ? conf().action : 'shutdown');
+const setAction = (a) => setConf({ action: a });
+// average load (%) over the quiet window that counts as working: env, else calibrated, else 20
+const busyAt = () => ({ cpu: env('NIGHT_OWL_BUSY_CPU', conf().busyCpu || 20), gpu: env('NIGHT_OWL_BUSY_GPU', conf().busyGpu || 20) });
+// "HH:MM" deadline -> its first occurrence after `from`. NIGHT_OWL_DEADLINE_SEC: self-check hook, seconds after arming
+const deadlineAt = (from) => {
+  if (process.env.NIGHT_OWL_DEADLINE_SEC) return from + Number(process.env.NIGHT_OWL_DEADLINE_SEC) * 1000;
+  const m = /^(\d\d):(\d\d)$/.exec(conf().deadline || '');
+  if (!m) return null;
+  const d = new Date(from);
+  d.setHours(+m[1], +m[2], 0, 0);
+  if (d.getTime() <= from) d.setDate(d.getDate() + 1);
+  return d.getTime();
+};
+// phone ping through ntfy.sh, only when the user set a topic. Never throws.
+// ponytail: public ntfy.sh server only; add a server option if someone self-hosts
+async function notify(msg) {
+  const topic = conf().ntfy;
+  if (!topic) return;
+  if (DRY) return log(`[dry] notify: ${msg}`);
+  try { await fetch(`https://ntfy.sh/${topic}`, { method: 'POST', body: msg, headers: { Title: 'Night Owl' }, signal: AbortSignal.timeout(5000) }); }
+  catch (e) { log(`notify failed: ${e.message}`); }
+}
+function setOptions({ deadline, ntfy }) {
+  const p = {};
+  if (deadline !== undefined) {
+    if (deadline && !/^([01]\d|2[0-3]):[0-5]\d$/.test(deadline)) throw new Error('deadline must be HH:MM (24 h)');
+    p.deadline = deadline || null;
+  }
+  if (ntfy !== undefined) {
+    if (ntfy && !/^[\w-]{1,64}$/.test(ntfy)) throw new Error('topic: letters, digits, - and _ only');
+    p.ntfy = ntfy || null;
+  }
+  setConf(p);
+  return p.ntfy ? notify('Night Owl is connected to this phone.') : undefined;
+}
+// last run, for the "what happened last night" view. ponytail: reads the last 32 KB of the log only
+function report() {
+  let lines;
+  try {
+    const fd = fs.openSync(LOG, 'r');
+    const size = fs.fstatSync(fd).size;
+    const b = Buffer.alloc(Math.min(size, 32768));
+    fs.readSync(fd, b, 0, b.length, size - b.length);
+    fs.closeSync(fd);
+    lines = b.toString().split('\n').filter(Boolean);
+  } catch { return []; }
+  const k = lines.findLastIndex((l) => l.includes(' armed pid='));
+  return (k < 0 ? [] : lines.slice(k)).slice(-40).map((l) => ({ t: Date.parse(l.slice(0, 24)), m: l.slice(25) }));
+}
 
 // ---- background tasks still running when a turn ends ----
 // Claude can end its turn while a background command or async agent keeps working, then gets woken by its
@@ -97,7 +147,6 @@ function sessions() {
   }
   return { n, bg };
 }
-const busy = () => sessions().n;
 
 // ---- OS shutdown / sleep ----
 function osShutdown() {
@@ -112,12 +161,14 @@ function osAbort() {
   else spawnSync('shutdown', ['-c']);
 }
 
-function osSleep() {
-  if (DRY) return log('[dry] sleep requested');
+function osSleep(kind) {
+  if (DRY) return log(`[dry] ${kind} requested`);
+  const deep = kind === 'hibernate';
   // SetSuspendState('Suspend') sleeps even when hibernation is on (rundll32 powrprof would hibernate instead)
-  if (process.platform === 'win32') spawnSync('powershell', ['-NoProfile', '-Command', "Add-Type -AssemblyName System.Windows.Forms; [void][System.Windows.Forms.Application]::SetSuspendState('Suspend', $false, $false)"], { windowsHide: true });
-  else if (process.platform === 'darwin') spawnSync('pmset', ['sleepnow']);
-  else spawnSync('systemctl', ['suspend']);
+  // ponytail: hibernate needs hibernation enabled in Windows (powercfg /a); no fallback to sleep
+  if (process.platform === 'win32') spawnSync('powershell', ['-NoProfile', '-Command', `Add-Type -AssemblyName System.Windows.Forms; [void][System.Windows.Forms.Application]::SetSuspendState('${deep ? 'Hibernate' : 'Suspend'}', $false, $false)`], { windowsHide: true });
+  else if (process.platform === 'darwin') spawnSync('pmset', ['sleepnow']); // macOS picks sleep or hibernate itself
+  else spawnSync('systemctl', [deep ? 'hibernate' : 'suspend']);
 }
 
 // ---- is the PC doing real work? ----
@@ -168,7 +219,8 @@ async function watch() {
     const avg = (f) => Math.round(samples.reduce((s, x) => s + (x[f] || 0), 0) / samples.length);
     const cpu = avg('cpu');
     const gpu = samples.at(-1).gpu == null ? null : avg('gpu');
-    const quiet = now - started >= QUIET && cpu < BUSY_CPU && (gpu ?? 0) < BUSY_GPU;
+    const lim = busyAt();
+    const quiet = now - started >= QUIET && cpu < lim.cpu && (gpu ?? 0) < lim.gpu;
     const isBusy = n - bg > 0 || (bg > 0 && !quiet);
     const key = `active=${n - bg} waiting=${bg} quiet=${quiet}`;
     if (key !== lastKey) { log(`${key} cpu=${cpu}% gpu=${gpu ?? 'n/a'}% -> ${isBusy ? 'busy' : 'idle'}`); lastKey = key; }
@@ -177,25 +229,30 @@ async function watch() {
   };
   const put = (shutdownAt = null) => { try { fs.writeFileSync(STATE, JSON.stringify({ seen, idleSince, shutdownAt, ...view })); } catch {} };
   log(`armed pid=${process.pid}`);
+  await sleep(1000); // so the first CPU sample covers a real interval, not the few ms since startup
   while (armed()) {
-    if (check()) { seen = true; idleSince = null; }
-    else if (seen) {
+    const dl = deadlineAt(started);
+    const force = !!dl && Date.now() >= dl; // deadline: act no matter what Claude is doing; only disarming stops it
+    const working = check();
+    if (working && !force) { seen = true; idleSince = null; }
+    else if (seen || force) {
       idleSince ??= Date.now();
-      if (Date.now() - idleSince >= GRACE) {
+      if (force || Date.now() - idleSince >= GRACE) {
         const act = action(); // shutdown uses the OS timer (visible, abortable); sleep has none, so we count down ourselves
         if (act === 'shutdown') osShutdown();
-        log(`countdown started (${act})`);
+        log(`countdown started (${act})${force ? ', deadline reached' : ''}`);
         const end = Date.now() + COUNTDOWN * 1000;
         put(end);
+        await notify(`${force ? `Deadline reached${working ? ' with Claude still working' : ''}` : 'All Claude sessions finished'}. PC will ${ACTIONS[act]} in ${COUNTDOWN} s.`);
         let aborted = false;
         while (Date.now() < end + (act === 'shutdown' ? 5000 : 0)) { // shutdown: stay alive past the OS timer so we can still abort it
           await sleep(Math.min(2000, POLL));
-          if (!armed() || check()) { if (act === 'shutdown') osAbort(); aborted = true; break; }
+          if (!armed() || (!force && check())) { if (act === 'shutdown') osAbort(); aborted = true; break; }
         }
         if (!aborted) {
           fs.rmSync(ARMED, { force: true }); // one-shot: disarmed at next boot or wake
-          log(act === 'sleep' ? 'going to sleep' : 'shutting down');
-          if (act === 'sleep') osSleep();
+          log({ shutdown: 'shutting down', sleep: 'going to sleep', hibernate: 'hibernating' }[act]);
+          if (act !== 'shutdown') osSleep(act);
           return;
         }
         log('countdown aborted: activity or disarm');
@@ -253,7 +310,7 @@ function arm() {
   const p = spawn(process.execPath, self('watch'), { detached: true, stdio: 'ignore', windowsHide: true });
   p.unref();
   fs.writeFileSync(ARMED, JSON.stringify({ pid: p.pid, since: Date.now() }));
-  return `armed (watcher pid ${p.pid}). PC ${action() === 'sleep' ? 'sleeps' : 'shuts down'} ${GRACE / 1000}s after all Claude sessions finish.`;
+  return `armed (watcher pid ${p.pid}). PC will ${ACTIONS[action()]} ${GRACE / 1000}s after all Claude sessions finish.`;
 }
 function status() {
   const a = readArmed();
@@ -263,7 +320,12 @@ function status() {
   const { n, bg } = sessions();
   // the watcher decides what counts as busy (it knows the PC load); the panel only reports its verdict
   const eta = armed ? st.shutdownAt ?? (st.idleSince ? st.idleSince + GRACE + COUNTDOWN * 1000 : null) : null;
-  return { armed, pid: a?.pid, hooks: installed(), action: action(), busy: n, waiting: bg, counting: armed && !!st.shutdownAt, eta, cpu: st.cpu, gpu: st.gpu, quietMin: QUIET / 60000, now: Date.now(), dry: DRY };
+  const c = conf();
+  return {
+    armed, pid: a?.pid, hooks: installed(), action: action(), busy: n, waiting: bg, counting: armed && !!st.shutdownAt, eta, cpu: st.cpu, gpu: st.gpu,
+    quietMin: QUIET / 60000, limit: busyAt(), deadline: c.deadline || '', deadlineAt: armed ? deadlineAt(a.since) : null, ntfy: c.ntfy || '',
+    calibrating: (c.calUntil || 0) > Date.now(), report: report(), now: Date.now(), dry: DRY,
+  };
 }
 
 // ---- local web UI: 127.0.0.1 only, POSTs need the per-run token baked into the page ----
@@ -272,7 +334,11 @@ function ui() {
   const url = `http://127.0.0.1:${port}`;
   const token = randomUUID();
   const assets = { '/logo.png': 'image/png', '/favicon.png': 'image/png', '/banner.webp': 'image/webp', '/fredoka.woff2': 'font/woff2', '/nunito.woff2': 'font/woff2' };
-  const actions = { on: arm, off: () => fs.rmSync(ARMED, { force: true }), install, sleep: () => setAction('sleep'), shutdown: () => setAction('shutdown') };
+  const actions = {
+    on: arm, off: () => fs.rmSync(ARMED, { force: true }), install, set: setOptions,
+    sleep: () => setAction('sleep'), shutdown: () => setAction('shutdown'), hibernate: () => setAction('hibernate'),
+    calibrate: () => { setConf({ calUntil: Date.now() + CAL * 1000 + 3000 }); spawn(process.execPath, self('calibrate'), { detached: true, stdio: 'ignore', windowsHide: true }).unref(); },
+  };
   const open = () => {
     if (process.env.NIGHT_OWL_NO_OPEN) return;
     // Own chromeless window through the Edge runtime that ships with Windows: no browser tab, own profile.
@@ -300,8 +366,12 @@ function ui() {
       const name = p.startsWith('/api/') ? p.slice(5) : '';
       if (req.method === 'POST' && Object.hasOwn(actions, name)) {
         if (req.headers['x-night-owl'] !== token) return json(403, { error: 'forbidden' });
-        actions[name]();
-        return json(200, status());
+        let body = '';
+        req.on('data', (d) => { body += d; if (body.length > 1024) req.destroy(); }).on('end', () => {
+          try { actions[name](body ? JSON.parse(body) : {}); json(200, status()); }
+          catch (e) { json(400, { error: e.message }); }
+        });
+        return;
       }
       json(404, { error: 'not found' });
     } catch (e) { json(500, { error: e.message }); }
@@ -332,9 +402,34 @@ const cmds = {
   cancel() { cmds.off(); osAbort(); console.log('pending shutdown aborted'); },
   mode() {
     const a = process.argv[3];
-    if (a !== 'sleep' && a !== 'shutdown') throw new Error('usage: night-owl mode <shutdown|sleep>');
+    if (!Object.hasOwn(ACTIONS, a)) throw new Error('usage: night-owl mode <shutdown|sleep|hibernate>');
     setAction(a);
     console.log(`when Claude finishes: ${a}`);
+  },
+  deadline() {
+    const a = process.argv[3];
+    if (!a) throw new Error('usage: night-owl deadline <HH:MM|off>');
+    setOptions({ deadline: a === 'off' ? '' : a });
+    console.log(a === 'off' ? 'deadline off' : `when armed, the PC will ${ACTIONS[action()]} at ${a} at the latest`);
+  },
+  async notify() {
+    const a = process.argv[3];
+    if (!a) throw new Error('usage: night-owl notify <ntfy-topic|off>');
+    await setOptions({ ntfy: a === 'off' ? '' : a });
+    console.log(a === 'off' ? 'phone ping off' : `test ping sent to ntfy.sh/${a}. Subscribe to that topic in the ntfy app.`);
+  },
+  // measure the PC at rest, so background noise (VMs, chat apps) is not mistaken for work
+  async calibrate() {
+    console.log(`measuring idle load for ${CAL}s. Leave the PC alone.`);
+    const xs = [];
+    for (let k = 0; k < Math.max(1, CAL / 2); k++) { await sleep(2000); xs.push(load()); }
+    const lim = (f) => Math.min(90, Math.max(20, Math.round(xs.reduce((s, x) => s + (x[f] || 0), 0) / xs.length) + 15));
+    setConf({ busyCpu: lim('cpu'), busyGpu: lim('gpu'), calUntil: 0 });
+    console.log(`PC counts as working above ${lim('cpu')}% CPU or ${lim('gpu')}% GPU`);
+  },
+  report() {
+    const r = report();
+    console.log(r.length ? r.map((x) => `${new Date(x.t).toLocaleString()}  ${x.m}`).join('\n') : 'no run yet');
   },
   status() {
     const s = status();
@@ -343,12 +438,14 @@ const cmds = {
     console.log(`mode:    ${s.action}`);
     console.log(`busy:    ${s.busy} session(s)${s.waiting ? `, ${s.waiting} waiting on background tasks` : ''}`);
     if (s.cpu != null) console.log(`load:    cpu ${s.cpu}%${s.gpu != null ? `, gpu ${s.gpu}%` : ''} (average)`);
+    if (s.deadlineAt) console.log(`deadline: ${new Date(s.deadlineAt).toLocaleString()}`);
+    if (s.ntfy) console.log(`ping:    ntfy.sh/${s.ntfy}`);
     if (s.eta) console.log(`${s.action} in ${Math.max(0, Math.round((s.eta - s.now) / 1000))}s`);
   },
 };
 const c = cmds[process.argv[2] || (SEA ? 'ui' : '')]; // double-clicked exe = open the panel
 if (!c) {
-  console.log('usage: night-owl <ui|on|off|cancel|status|mode <shutdown|sleep>|install|uninstall>');
+  console.log('usage: night-owl <ui|on|off|cancel|status|report|mode <shutdown|sleep|hibernate>|deadline <HH:MM|off>|notify <topic|off>|calibrate|install|uninstall>');
   process.exit(process.argv[2] ? 1 : 0);
 }
 try { await c(); } catch (e) { console.error(e.message); process.exit(1); }

@@ -13,7 +13,7 @@ const env = {
 };
 const pcLoad = (cpu, gpu = 0) => fs.writeFileSync(env.NIGHT_OWL_LOAD_FILE, `${cpu} ${gpu}`);
 pcLoad(1);
-const run = (args, input) => spawnSync(process.execPath, ['night-owl.mjs', ...args], { env, input, encoding: 'utf8' });
+const run = (args, input, extra) => spawnSync(process.execPath, ['night-owl.mjs', ...args], { env: { ...env, ...extra }, input, encoding: 'utf8' });
 const event = (name, id = 's1') => run(['hook'], JSON.stringify({ hook_event_name: name, session_id: id }));
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const log = () => { try { return fs.readFileSync(path.join(env.NIGHT_OWL_HOME, 'night-owl.log'), 'utf8'); } catch { return ''; } };
@@ -81,7 +81,34 @@ await sleep(13000);
 assert.ok(log().includes('sleep requested'), 'quiet PC: leftover background task must not block sleep');
 assert.equal(log().split('shutdown requested').length - 1, 1, 'sleep mode must not call shutdown');
 run(['off']);
+
+// deadline: hibernate at the set time even though Claude is still working, and ping the phone
+assert.equal(run(['deadline', '25:00']).status, 1, 'bad time must be rejected');
+assert.equal(run(['notify', 'bad topic!']).status, 1, 'bad topic must be rejected');
+run(['notify', 'owl-test']); // dry run: logged, never sent
+assert.ok(log().includes('[dry] notify: Night Owl is connected'));
+run(['mode', 'hibernate']);
+await sleep(1500); // previous watcher exits
+pcLoad(90);
+event('UserPromptSubmit', 'a');
+run(['on'], undefined, { NIGHT_OWL_DEADLINE_SEC: '3' });
+await sleep(2000);
+assert.ok(!log().includes('hibernate requested'), 'before the deadline a busy session holds the PC');
+await sleep(7000);
+assert.ok(log().includes('deadline reached'), 'deadline must override a busy session');
+assert.ok(log().includes('[dry] notify: Deadline reached with Claude still working. PC will hibernate'));
+assert.ok(log().includes('hibernate requested'));
+assert.match(run(['report']).stdout, /armed pid=[\s\S]*hibernating/, 'report shows the last run');
+event('Stop', 'a');
+run(['notify', 'off']);
 run(['mode', 'shutdown']);
+
+// calibrate: idle PC at 30% CPU -> counts as working above 45%
+pcLoad(30, 0);
+run(['calibrate'], undefined, { NIGHT_OWL_CAL_SEC: '2' });
+const cfg = JSON.parse(fs.readFileSync(path.join(env.NIGHT_OWL_HOME, 'config.json'), 'utf8'));
+assert.equal(cfg.busyCpu, 45);
+assert.equal(cfg.busyGpu, 20);
 
 // UI: serves page, rejects POST without token, arms with it
 const PORT = 47470 + (process.pid % 100);
@@ -92,6 +119,10 @@ const token = (await (await fetch(base)).text()).match(/'x-night-owl': '([\w-]+)
 assert.equal((await (await fetch(base + '/api/status')).json()).armed, false);
 assert.equal((await fetch(base + '/api/on', { method: 'POST' })).status, 403);
 const post = async (p) => (await fetch(base + p, { method: 'POST', headers: { 'x-night-owl': token } })).json();
+const set = (o) => fetch(base + '/api/set', { method: 'POST', headers: { 'x-night-owl': token }, body: JSON.stringify(o) });
+assert.equal((await set({ deadline: 'soon' })).status, 400);
+assert.equal((await (await set({ deadline: '04:00' })).json()).deadline, '04:00');
+assert.equal((await (await set({ deadline: '' })).json()).deadline, '');
 const on = await post('/api/on');
 assert.equal(on.armed, true);
 assert.equal((await post('/api/off')).armed, false);
