@@ -1,6 +1,6 @@
 {
   "name": "night-owl-claude",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Shut down or sleep your PC automatically when all Claude Code sessions finish.",
   "type": "module",
   "bin": {

@@ -27,6 +27,9 @@ const env = (k, d) => Number(process.env[k]) || d;
 const GRACE = env('NIGHT_OWL_GRACE_SEC', 180) * 1000; // idle this long before countdown
 const STALE = env('NIGHT_OWL_STALE_MIN', 60) * 60000; // ignore markers older than this (crashed sessions)
 const BG_MAX = env('NIGHT_OWL_BG_MAX_MIN', 480) * 60000; // longest we wait on a background task that never reports back
+const QUIET = env('NIGHT_OWL_QUIET_MIN', 10) * 60000; // PC calm this long = pending background tasks are leftovers
+const BUSY_CPU = env('NIGHT_OWL_BUSY_CPU', 20); // average % over the quiet window that counts as working
+const BUSY_GPU = env('NIGHT_OWL_BUSY_GPU', 20);
 const COUNTDOWN = env('NIGHT_OWL_COUNTDOWN_SEC', 60); // OS shutdown timer, abortable
 const POLL = env('NIGHT_OWL_POLL_SEC', 10) * 1000;
 
@@ -117,16 +120,65 @@ function osSleep() {
   else spawnSync('systemctl', ['suspend']);
 }
 
+// ---- is the PC doing real work? ----
+// A session that ended its turn with background tasks pending only matters while something is running.
+// Leftover wait-loops ("until grep DONE build.log; do sleep 60; done") never exit and never report back,
+// so the transcript cannot tell a live job from a dead one. System load can.
+let cpuPrev = os.cpus().map((c) => c.times);
+let gpuOk = true;
+function load() {
+  if (process.env.NIGHT_OWL_LOAD_FILE) { // self-check hook: file holds "cpu gpu"
+    try { const [cpu, gpu] = fs.readFileSync(process.env.NIGHT_OWL_LOAD_FILE, 'utf8').trim().split(/\s+/).map(Number); return { cpu, gpu }; }
+    catch { return { cpu: 0, gpu: 0 }; }
+  }
+  const now = os.cpus().map((c) => c.times);
+  let idle = 0;
+  let total = 0;
+  now.forEach((t, k) => {
+    for (const f in t) total += t[f] - (cpuPrev[k]?.[f] ?? 0);
+    idle += t.idle - (cpuPrev[k]?.idle ?? 0);
+  });
+  cpuPrev = now;
+  const cpu = total > 0 ? Math.round(100 * (1 - idle / total)) : 0;
+  let gpu = null;
+  if (gpuOk) { // ponytail: NVIDIA only; machines without nvidia-smi are judged on CPU alone
+    const r = spawnSync('nvidia-smi', ['--query-gpu=utilization.gpu', '--format=csv,noheader,nounits'], { encoding: 'utf8', windowsHide: true, timeout: 4000 });
+    if (r.status === 0) gpu = Math.max(0, ...r.stdout.trim().split(/\s+/).map(Number).filter(Number.isFinite));
+    else gpuOk = false;
+  }
+  return { cpu, gpu };
+}
+
 // ---- watcher (detached background process) ----
 async function watch() {
   // arm() owns armed.json; the watcher never writes it, so a quick off cannot be undone by a late-starting watcher
   const armed = () => readArmed()?.pid === process.pid;
-  let seen = false; // only shut down after we saw Claude work since arming
+  const started = Date.now();
+  const samples = []; // load over the last QUIET window; averaged so one spike does not reset the clock
+  let seen = false; // only act after we saw Claude work since arming
   let idleSince = null;
-  const put = (shutdownAt = null) => { try { fs.writeFileSync(STATE, JSON.stringify({ seen, idleSince, shutdownAt })); } catch {} };
+  let view = {};
+  let lastKey = '';
+  // true while any session is mid-turn, or waits on background tasks while the PC is still working
+  const check = () => {
+    const now = Date.now();
+    const { n, bg } = sessions();
+    samples.push({ t: now, ...load() });
+    while (samples[0].t < now - QUIET) samples.shift();
+    const avg = (f) => Math.round(samples.reduce((s, x) => s + (x[f] || 0), 0) / samples.length);
+    const cpu = avg('cpu');
+    const gpu = samples.at(-1).gpu == null ? null : avg('gpu');
+    const quiet = now - started >= QUIET && cpu < BUSY_CPU && (gpu ?? 0) < BUSY_GPU;
+    const isBusy = n - bg > 0 || (bg > 0 && !quiet);
+    const key = `active=${n - bg} waiting=${bg} quiet=${quiet}`;
+    if (key !== lastKey) { log(`${key} cpu=${cpu}% gpu=${gpu ?? 'n/a'}% -> ${isBusy ? 'busy' : 'idle'}`); lastKey = key; }
+    view = { cpu, gpu, quiet };
+    return isBusy;
+  };
+  const put = (shutdownAt = null) => { try { fs.writeFileSync(STATE, JSON.stringify({ seen, idleSince, shutdownAt, ...view })); } catch {} };
   log(`armed pid=${process.pid}`);
   while (armed()) {
-    if (busy() > 0) { seen = true; idleSince = null; }
+    if (check()) { seen = true; idleSince = null; }
     else if (seen) {
       idleSince ??= Date.now();
       if (Date.now() - idleSince >= GRACE) {
@@ -138,7 +190,7 @@ async function watch() {
         let aborted = false;
         while (Date.now() < end + (act === 'shutdown' ? 5000 : 0)) { // shutdown: stay alive past the OS timer so we can still abort it
           await sleep(Math.min(2000, POLL));
-          if (!armed() || busy() > 0) { if (act === 'shutdown') osAbort(); aborted = true; break; }
+          if (!armed() || check()) { if (act === 'shutdown') osAbort(); aborted = true; break; }
         }
         if (!aborted) {
           fs.rmSync(ARMED, { force: true }); // one-shot: disarmed at next boot or wake
@@ -209,8 +261,9 @@ function status() {
   let st = {};
   if (armed) try { st = JSON.parse(fs.readFileSync(STATE, 'utf8')); } catch {}
   const { n, bg } = sessions();
-  const eta = !armed || n ? null : st.shutdownAt ?? (st.idleSince ? st.idleSince + GRACE + COUNTDOWN * 1000 : null);
-  return { armed, pid: a?.pid, hooks: installed(), action: action(), busy: n, waiting: bg, counting: !!st.shutdownAt && !n, eta, now: Date.now(), dry: DRY };
+  // the watcher decides what counts as busy (it knows the PC load); the panel only reports its verdict
+  const eta = armed ? st.shutdownAt ?? (st.idleSince ? st.idleSince + GRACE + COUNTDOWN * 1000 : null) : null;
+  return { armed, pid: a?.pid, hooks: installed(), action: action(), busy: n, waiting: bg, counting: armed && !!st.shutdownAt, eta, cpu: st.cpu, gpu: st.gpu, quietMin: QUIET / 60000, now: Date.now(), dry: DRY };
 }
 
 // ---- local web UI: 127.0.0.1 only, POSTs need the per-run token baked into the page ----
@@ -289,6 +342,7 @@ const cmds = {
     console.log(`hooks:   ${s.hooks ? 'installed' : 'NOT installed (night-owl install)'}`);
     console.log(`mode:    ${s.action}`);
     console.log(`busy:    ${s.busy} session(s)${s.waiting ? `, ${s.waiting} waiting on background tasks` : ''}`);
+    if (s.cpu != null) console.log(`load:    cpu ${s.cpu}%${s.gpu != null ? `, gpu ${s.gpu}%` : ''} (average)`);
     if (s.eta) console.log(`${s.action} in ${Math.max(0, Math.round((s.eta - s.now) / 1000))}s`);
   },
 };

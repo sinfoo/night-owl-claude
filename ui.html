@@ -116,6 +116,7 @@ function render(s) {
   armed = s.armed;
   const left = s.eta ? mmss(s.eta - s.now) : null;
   const nap = s.action === 'sleep';
+  const loadTxt = s.cpu == null ? '' : `CPU ${s.cpu}%` + (s.gpu == null ? '' : `, GPU ${s.gpu}%`);
   const [Verb, verb, noun, doing] = nap ? ['Sleep', 'sleep', 'Sleep', 'Going to sleep'] : ['Shut down', 'shut down', 'Shutdown', 'Shutting down'];
   const bg = s.waiting ? ` ${s.waiting} of them ended the turn but still ${s.waiting === 1 ? 'has' : 'have'} background tasks running.` : '';
   $('card').className = 'card' + (s.armed ? ' on' : '') + (s.counting ? ' counting' : '');
@@ -125,8 +126,9 @@ function render(s) {
   const [title, sub] =
     !s.armed ? ['Owl is asleep', s.busy ? `${s.busy} Claude ${plural} working. Your PC stays on when they finish.` : `Your PC stays on. Turn the switch on to let it ${verb} after Claude.`]
     : s.counting ? [`${doing} in <b>${left}</b>`, 'All sessions finished. Turn the switch off to cancel.']
-    : s.busy && s.waiting === s.busy ? ['Waiting on background tasks', `Claude ended its turn, but background work is still running in ${s.busy} ${plural}. Nothing happens until it reports back.`]
-    : s.busy ? [`Watching <b>${s.busy}</b> ${plural}`, `Go to bed. The PC will ${verb} once every session has finished.${bg}`]
+    : s.busy > s.waiting ? [`Watching <b>${s.busy}</b> ${plural}`, `Go to bed. The PC will ${verb} once every session has finished.${bg}`]
+    : s.waiting && !left ? ['Waiting on background tasks', `Claude's turn ended with background tasks still pending${loadTxt ? ` (PC load: ${loadTxt})` : ''}. It will ${verb} after ${s.quietMin} quiet minutes.`]
+    : left && s.waiting ? [`PC is quiet. ${noun} in <b>${left}</b>`, 'Background tasks never reported back, but nothing is running any more. New activity resets the timer.']
     : left ? [`All quiet. ${noun} in <b>${left}</b>`, 'Every session finished. New Claude activity resets the timer.']
     : ['Waiting for Claude', 'Nothing has run since you turned this on. It will not act until Claude has worked.'];
   $('title').innerHTML = title;
@@ -141,7 +143,7 @@ function render(s) {
   $('eta').textContent = left || '–';
   $('hooks').className = s.hooks ? '' : 'warn';
   $('hooks').innerHTML = s.hooks ? 'Ready' : '<button class="mini" id="install">Install</button>';
-  $('dry').textContent = s.dry ? 'Dry run' : '';
+  $('dry').textContent = s.dry ? 'Dry run' : s.armed ? loadTxt : '';
   document.title = s.counting ? `${left} · Night Owl` : s.armed ? 'Active · Night Owl' : 'Night Owl';
 }
 async function api(path, method = 'GET') {

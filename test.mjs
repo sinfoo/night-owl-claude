@@ -9,7 +9,10 @@ const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'night-owl-'));
 const env = {
   ...process.env, NIGHT_OWL_HOME: path.join(tmp, 'home'), NIGHT_OWL_SETTINGS: path.join(tmp, 'settings.json'),
   NIGHT_OWL_DRY: '1', NIGHT_OWL_GRACE_SEC: '2', NIGHT_OWL_COUNTDOWN_SEC: '2', NIGHT_OWL_POLL_SEC: '1',
+  NIGHT_OWL_QUIET_MIN: '0.05', NIGHT_OWL_LOAD_FILE: path.join(tmp, 'load'), // quiet window 3 s, fake PC load
 };
+const pcLoad = (cpu, gpu = 0) => fs.writeFileSync(env.NIGHT_OWL_LOAD_FILE, `${cpu} ${gpu}`);
+pcLoad(1);
 const run = (args, input) => spawnSync(process.execPath, ['night-owl.mjs', ...args], { env, input, encoding: 'utf8' });
 const event = (name, id = 's1') => run(['hook'], JSON.stringify({ hook_event_name: name, session_id: id }));
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -47,6 +50,7 @@ const line = (o) => fs.appendFileSync(transcript, JSON.stringify(o) + '\n');
 line({ type: 'user', timestamp: '2000-01-01T00:00:00Z', toolUseResult: { backgroundTaskId: 'beforeboot' } }); // died with an earlier boot
 line({ type: 'user', timestamp: new Date().toISOString(), toolUseResult: { stdout: '', backgroundTaskId: 'bgtask1' } });
 const stopB = () => run(['hook'], JSON.stringify({ hook_event_name: 'Stop', session_id: 'b', transcript_path: transcript }));
+pcLoad(90, 95); // the job is really running
 stopB();
 assert.match(run(['status']).stdout, /busy:\s+1 session\(s\), 1 waiting on background tasks/);
 await sleep(6000);
@@ -64,11 +68,17 @@ run(['off']);
 // sleep mode: same flow, sleeps instead of shutting down
 run(['mode', 'sleep']);
 run(['on']);
+// ...and a leftover wait-loop that never reports back must not hold a quiet PC awake
+pcLoad(90);
+const zombie = path.join(tmp, 'a.jsonl');
+fs.writeFileSync(zombie, JSON.stringify({ type: 'user', timestamp: new Date().toISOString(), toolUseResult: { backgroundTaskId: 'waitloop' } }) + '\n');
 event('UserPromptSubmit', 'a');
-await sleep(2000);
-event('Stop', 'a');
-await sleep(9000);
-assert.ok(log().includes('sleep requested'), 'should sleep after grace + countdown');
+run(['hook'], JSON.stringify({ hook_event_name: 'Stop', session_id: 'a', transcript_path: zombie }));
+await sleep(7000);
+assert.ok(!log().includes('sleep requested'), 'PC still working: keep waiting');
+pcLoad(2); // whatever it was has ended; the wait-loop never says so
+await sleep(13000);
+assert.ok(log().includes('sleep requested'), 'quiet PC: leftover background task must not block sleep');
 assert.equal(log().split('shutdown requested').length - 1, 1, 'sleep mode must not call shutdown');
 run(['off']);
 run(['mode', 'shutdown']);
